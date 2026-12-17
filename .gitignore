@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 运行时生成的配置（含本机记住的游戏/语言）
+GearsTrainer.json
+
+# 调试产物
+*.png
+probe*.py
+test*.py
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

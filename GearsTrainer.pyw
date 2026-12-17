@@ -1,0 +1,1554 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+战争机器 修改器（PyQt6 图形版 / GearsTrainer）
+
+已实现：战争机器 2、战争机器 3、战争机器：审判（COGBox / rexglue 版）
+        进程分别是 gow2.exe / gow3.exe / gowj.exe
+
+性能要点：
+  * 遍历 GObjects（十几万到二十万对象）一次要 1~8s，所以武器实例列表在连接时扫一次并缓存；
+    平时每轮只读十几个对象的几十字节，耗时可忽略。
+  * 所有内存读写都在工作线程里跑，主线程只负责画界面，拖动窗口不会被卡住。
+"""
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtWidgets import (
+    QApplication, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+    QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+PROC_ACCESS = 0x0400 | 0x0010 | 0x0020 | 0x0008
+
+APP_NAME = 'GearsTrainer'
+APP_VERSION = '1.0'
+AUTHOR = 'yan1990y'
+REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
+
+LANG = 'zh'          # 'zh' / 'en'，启动时从配置里读
+
+
+def tr(zh, en):
+    """就地双语：界面切换语言时不需要重新构造控件。"""
+    return zh if LANG == 'zh' else en
+
+
+# --------------------------------------------------------------------------- #
+#  进程内存
+# --------------------------------------------------------------------------- #
+class GuestProcess:
+    def __init__(self, pid):
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(PROC_ACCESS, False, pid)
+        if not h:
+            raise OSError(f'OpenProcess 失败（错误码 {ctypes.get_last_error()}）')
+        self.handle = ctypes.c_void_p(h)
+        self.pid = pid
+        self.buf = ctypes.create_string_buffer(8192)
+        self.got = ctypes.c_size_t(0)
+        self._names = {}
+
+    def close(self):
+        if self.handle:
+            k32.CloseHandle(self.handle)
+            self.handle = None
+
+    def read(self, addr, size):
+        if not self.handle:
+            return None
+        if size > len(self.buf):
+            self.buf = ctypes.create_string_buffer(size)
+        if not k32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), self.buf,
+                                     size, ctypes.byref(self.got)):
+            return None
+        return self.buf.raw[:self.got.value]
+
+    def write(self, addr, data):
+        if not self.handle:
+            return False
+        buf = ctypes.create_string_buffer(data, len(data))
+        n = ctypes.c_size_t(0)
+        ok = k32.WriteProcessMemory(self.handle, ctypes.c_void_p(addr), buf,
+                                    len(data), ctypes.byref(n))
+        return bool(ok) and n.value == len(data)
+
+    def is_alive(self):
+        """零开销存活检查：直接问句柄，不 spawn tasklist。"""
+        if not self.handle:
+            return False
+        code = ctypes.c_ulong(0)
+        if not k32.GetExitCodeProcess(self.handle, ctypes.byref(code)):
+            return False
+        return code.value == 259        # STILL_ACTIVE
+
+
+def find_pid(exe_name):
+    try:
+        out = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {exe_name}', '/FO', 'CSV', '/NH'],
+                             capture_output=True, text=True, timeout=8,
+                             encoding='gbk', errors='ignore',
+                             creationflags=0x08000000).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) >= 2 and parts[0].lower() == exe_name.lower():
+            try:
+                return int(parts[1])
+            except ValueError:
+                pass
+    return None
+
+
+# --------------------------------------------------------------------------- #
+#  后端
+# --------------------------------------------------------------------------- #
+class BaseBackend:
+    exe = ''
+    implemented = False
+    has_native = True
+    native_label = ''
+    native_label_en = ''
+
+    def __init__(self):
+        self.proc = None
+        self.info = {}
+        self._snap = {}
+        self.fail_note = ('', '')       # (中文, English)，给界面显示连接失败原因
+
+    def fail(self, zh, en=''):
+        self.fail_note = (zh, en or zh)
+
+    def fail_text(self):
+        return tr(*self.fail_note) if isinstance(self.fail_note, tuple) else str(self.fail_note)
+
+    def native_text(self):
+        return tr(self.native_label, self.native_label_en or self.native_label)
+
+    def connect(self):
+        self.cancel = False
+        self.fail_note = ('', '')
+        if self.proc:
+            return True
+        pid = find_pid(self.exe)
+        if pid is None:
+            self.fail(f'没找到 {self.exe} 进程，请先把游戏运行起来',
+                      f'{self.exe} is not running — start the game first')
+            return False
+        if self.cancel:
+            return False
+        try:
+            self.proc = GuestProcess(pid)
+        except OSError:
+            self.proc = None
+            self.fail(f'打不开 {self.exe}（PID {pid}），可能需要管理员权限',
+                      f"Can't open {self.exe} (PID {pid}) — try running as administrator")
+            return False
+        try:
+            ok = self._after_connect()
+        except Exception as exc:
+            self.fail(f'读取失败：{exc}', f'Read failed: {exc}')
+            ok = False
+        if not ok and not any(self.fail_note):
+            self.fail(f'{self.exe} 里没找到对象表，版本不匹配或还没进关卡',
+                      f'Object tables not found in {self.exe} — wrong build, or the game is still loading')
+        if not ok:
+            self.disconnect()
+        return ok
+
+    def _after_connect(self):
+        return True
+
+    def disconnect(self):
+        if self.proc:
+            self.proc.close()
+        self.proc = None
+        self.info = {}
+        self._snap = {}
+
+    def alive(self):
+        return bool(self.proc) and self.proc.is_alive()
+
+    def rows(self):
+        return []
+
+    def freeze_snapshot(self):
+        return 0
+
+    def freeze_apply(self):
+        return 0
+
+    def refill(self):
+        return 0
+
+    def set_native_flag(self, on):
+        return 0
+
+    def invalidate(self):
+        pass
+
+    def hint(self):
+        return ''
+
+
+class Gow3Backend(BaseBackend):
+    """战争机器 3（TU6 / COGBox rexglue 移植版）"""
+
+    exe = 'gow3.exe'
+    implemented = True
+    native_label = '游戏原生无限备弹标志\n切 0x2C4 的 bit23，可选'
+    native_label_en = 'Native infinite reserve flag\nSets bit23 of 0x2C4 (optional)'
+
+    GUEST = 0x100000000
+    GNAMES = 0x8344D918
+    GOBJECTS = 0x8344D958
+
+    NAME_OFF = 44
+    CLS_OFF = 52
+    SUPER_OFF = 64
+    NAME_TEXT = 8
+
+    USED_OFF = 0x454
+    MAG_OFF = 0x458
+    SPARE_OFF = 0x45C
+    FLAG_OFF = 0x2C4
+    INF_SPARE_BIT = 0x00800000
+
+    def __init__(self):
+        super().__init__()
+        self.gw_cls = None
+        self._cls_cache = {}
+        self._last = {}
+        self._auto_rescan = False
+        self.held = None
+        self._inst = []
+        self._inst_ts = 0.0
+
+    def _rd(self, addr, n):
+        return self.proc.read(self.GUEST + addr, n)
+
+    def _u32(self, addr):
+        b = self._rd(addr, 4)
+        return None if not b or len(b) < 4 else int.from_bytes(b, 'big')
+
+    def _name(self, idx):
+        if not idx:
+            return '?'
+        cache = self.proc._names
+        if idx in cache:
+            return cache[idx]
+        out = '?'
+        nd = self._u32(self.GNAMES)
+        if nd:
+            e = self._u32(nd + idx * 4)
+            if e:
+                raw = self._rd(e + self.NAME_TEXT, 96)
+                if raw:
+                    out = raw.split(b'\x00')[0].decode('latin1', 'replace')
+        cache[idx] = out
+        return out
+
+    def _find_class(self, cls_name):
+        data = self._u32(self.GOBJECTS)
+        count = self._u32(self.GOBJECTS + 4) or 0
+        if not data or not (0 < count < 800000):
+            return None
+        for i in range(count):
+            obj = self._u32(data + i * 4)
+            if not obj:
+                continue
+            if self._name(self._u32(obj + self.NAME_OFF)) != cls_name:
+                continue
+            c = self._u32(obj + self.CLS_OFF)
+            if c and self._name(self._u32(c + self.NAME_OFF)) == 'Class':
+                return obj
+        return None
+
+    def _after_connect(self):
+        self.gw_cls = self._find_class('GearWeapon')
+        if not self.gw_cls:
+            return False
+        count = self._u32(self.GOBJECTS + 4) or 0
+        self.info = dict(objects=count, gearweapon=self.gw_cls)
+        self.invalidate()
+        return 0 < count < 800000
+
+    def invalidate(self):
+        self._inst = []
+        self._inst_ts = 0.0
+        self.cancel = False
+
+    def _obj_table(self):
+        """一次性把 GObjects 的指针数组整块读进来（20 万 × 4 字节 ≈ 800KB，1 次系统调用）。"""
+        data = self._u32(self.GOBJECTS)
+        count = self._u32(self.GOBJECTS + 4) or 0
+        if not data or not (0 < count < 800000):
+            return None, 0
+        raw = self.proc.read(self.GUEST + data, count * 4)
+        if not raw or len(raw) != count * 4:
+            return None, 0
+        return [int.from_bytes(raw[i:i + 4], 'big') for i in range(0, len(raw), 4)], count
+
+    def _instances(self, force=False):
+        """连接时扫描一次，之后一直复用；只有手动重扫或连接失效才重新遍历。
+
+        每个对象只发 1 次读（一次取回 name 索引 + class 指针）；
+        「这个 class 是不是武器类」按 class 指针缓存，类的复用率极高，几乎零额外开销。
+        """
+        if self._inst and not force:
+            return self._inst
+        ptrs, _count = self._obj_table()
+        if not ptrs:
+            return self._inst
+        cache = self._cls_cache
+        out = []
+        for i, obj in enumerate(ptrs):
+            if self.cancel:      # 取消连接 / 关窗口：放弃这次扫描
+                return self._inst
+            if not obj:
+                continue
+            head = self._rd(obj + self.NAME_OFF, 12)
+            if not head or len(head) != 12:
+                continue
+            cls = int.from_bytes(head[8:12], 'big')
+            if not cls:
+                continue
+            cname = cache.get(cls)
+            if cname is None:
+                cname = ''
+                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
+                if cn.startswith('GearWeap'):
+                    c = cls
+                    for _ in range(10):
+                        if c == self.gw_cls:
+                            cname = cn
+                            break
+                        if not c:
+                            break
+                        c = self._u32(c + self.SUPER_OFF)
+                cache[cls] = cname or ''
+            if not cname:
+                continue
+            name_idx = int.from_bytes(head[0:4], 'big')
+            if self._name(name_idx).startswith('Default__'):
+                continue
+            out.append((obj, cname))
+        if out:
+            self._inst = out
+            self._inst_ts = time.time()
+        return out or self._inst
+
+    def _read_ammo(self, obj):
+        raw = self._rd(obj + self.USED_OFF, 12)
+        flg = self._rd(obj + self.FLAG_OFF, 4)
+        if not raw or len(raw) != 12 or not flg or len(flg) != 4:
+            return None
+        return (int.from_bytes(raw[0:4], 'big'),
+                int.from_bytes(raw[4:8], 'big'),
+                int.from_bytes(raw[8:12], 'big'),
+                int.from_bytes(flg, 'big'))
+
+    def rows(self):
+        res = []
+        inst = self._instances()
+        fails = 0
+        for obj, cname in inst:
+            v = self._read_ammo(obj)
+            if v is None:
+                fails += 1
+                continue
+            used, mag, spare, flag = v
+            last = self._last.get(obj)
+            # 弹药数值刚刚变过的，就是玩家手上这把
+            if last is not None and (last[0] != used or last[1] != spare):
+                self.held = obj
+            self._last[obj] = (used, spare)
+            res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare,
+                        bool(flag & self.INF_SPARE_BIT), obj))
+        # 换关卡/重开后旧对象被销毁：多数读不到就作废缓存，下一轮自动重扫
+        if inst and fails and (fails == len(inst) or (fails >= 4 and fails * 2 >= len(inst))):
+            self.invalidate()
+            self._auto_rescan = True
+        # 还没识别出手上这把时，先把弹药最多的实弹武器当默认显示
+        if res and self.held not in {r[7] for r in res}:
+            real = [r for r in res if r[3] > 0]
+            self.held = max(real or res, key=lambda r: r[4] + r[5])[7]
+        res.sort(key=lambda r: (r[7] != self.held, -r[2]))
+        return [r[:7] for r in res]
+
+    def freeze_snapshot(self):
+        self._snap = {}
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            self._snap[obj] = (v[0], v[2])
+        return len(self._snap)
+
+    def freeze_apply(self):
+        n = 0
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            used, _mag, spare, _flag = v
+            if obj not in self._snap:
+                self._snap[obj] = (used, spare)
+                continue
+            used0, spare0 = self._snap[obj]
+            if used != used0 and self.proc.write(self.GUEST + obj + self.USED_OFF,
+                                                 used0.to_bytes(4, 'big')):
+                n += 1
+            if spare != spare0 and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
+                                                   spare0.to_bytes(4, 'big')):
+                n += 1
+        return n
+
+    def refill(self):
+        n = 0
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            used, mag, spare, _flag = v
+            if mag <= 0 and spare <= 1:
+                continue
+            if used and self.proc.write(self.GUEST + obj + self.USED_OFF, (0).to_bytes(4, 'big')):
+                n += 1
+            if spare < mag and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
+                                               mag.to_bytes(4, 'big')):
+                n += 1
+        return n
+
+    def set_native_flag(self, on):
+        n = 0
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            flag = v[3]
+            nv = (flag | self.INF_SPARE_BIT) if on else (flag & ~self.INF_SPARE_BIT)
+            if nv != flag and self.proc.write(self.GUEST + obj + self.FLAG_OFF,
+                                              nv.to_bytes(4, 'big')):
+                n += 1
+        return n
+
+    def hint(self):
+        if not self.gw_cls:
+            return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
+                      'GearWeapon class not found — still loading, or a different build')
+        return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
+                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x454/+0x458/+0x45C',
+                  f'GObjects {self.info.get("objects", 0):,} objects · '
+                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x454/+0x458/+0x45C')
+
+
+class Gow2Backend(Gow3Backend):
+    """战争机器 2（TU6 / COGBox rexglue 移植版）
+
+    字段与 3 代同名但偏移不同，且没有直接的 MagazineSize：
+    弹匣容量 = SpareAmmoCount / 剩余弹匣数（Lancer 300/6=50，手枪 96/8=12）。
+    """
+
+    exe = 'gow2.exe'
+    implemented = True
+    has_native = False            # 该作没有可用的原生无限弹药位
+    native_label = ('游戏原生无限弹药/备弹\n'
+                    '切 0x344 bit31、0x2B0 bit28（GOW2 未验证）')
+    native_label_en = ('Native infinite ammo/reserve\n'
+                       'toggles 0x344 bit31 and 0x2B0 bit28 (unverified in GOW2)')
+
+    GNAMES = 0x83158BC8
+    GOBJECTS = 0x83158BF4
+
+    SUPER_OFF = 60
+
+    USED_OFF = 0x4A4
+    SPARE_OFF = 0x4AC
+    MAGS_OFF = 0x4B0
+    FLAG_OFF = 0x344              # bInfiniteAmmo（未启用）
+    INF_SPARE_BIT = 0x80000000
+
+    def __init__(self):
+        super().__init__()
+        self._spare_max = {}
+
+    def _instances(self, force=False):
+        """按「类是 GearWeap* 的 UClass」判定实例，比顺着 super 链走更稳。"""
+        if self._inst and not force:
+            return self._inst
+        ptrs, _count = self._obj_table()
+        if not ptrs:
+            return self._inst
+        cache = self._cls_cache
+        out = []
+        for obj in ptrs:
+            if self.cancel:
+                return self._inst
+            if not obj:
+                continue
+            head = self._rd(obj + self.NAME_OFF, 12)
+            if not head or len(head) != 12:
+                continue
+            cls = int.from_bytes(head[8:12], 'big')
+            if not cls:
+                continue
+            cname = cache.get(cls)
+            if cname is None:
+                cname = ''
+                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
+                if cn.startswith('GearWeap'):
+                    cc = self._u32(cls + self.CLS_OFF)
+                    if cc and self._name(self._u32(cc + self.NAME_OFF) or 0) == 'Class':
+                        cname = cn
+                cache[cls] = cname
+            if not cname:
+                continue
+            if 'PickupFactory' in cname or cname in ('GearWeapon', 'GearWeaponPawn'):
+                continue
+            if self._name(int.from_bytes(head[0:4], 'big')).startswith('Default__'):
+                continue
+            out.append((obj, cname))
+        if out:
+            self._inst = out
+            self._inst_ts = time.time()
+        return out or self._inst
+
+    def _read_ammo(self, obj):
+        raw = self._rd(obj + self.USED_OFF, 16)
+        if not raw or len(raw) != 16:
+            return None
+        used = int.from_bytes(raw[0:4], 'big')
+        spare = int.from_bytes(raw[8:12], 'big')
+        mags = int.from_bytes(raw[12:16], 'big')
+        return used, spare, mags
+
+    def rows(self):
+        res = []
+        inst = self._instances()
+        fails = 0
+        for obj, cname in inst:
+            v = self._read_ammo(obj)
+            if v is None:
+                fails += 1
+                continue
+            used, spare, mags = v
+            if used > 100000 or spare > 100000 or mags > 1000:
+                fails += 1
+                continue
+            mag = (spare // mags) if mags else 0
+            if mag and used > mag:
+                mag = used
+            last = self._last.get(obj)
+            if last is not None and (last[0] != used or last[1] != spare):
+                self.held = obj
+            self._last[obj] = (used, spare)
+            self._spare_max[obj] = max(self._spare_max.get(obj, 0), spare)
+            res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare, False, obj))
+        if inst and fails and (fails == len(inst) or (fails >= 4 and fails * 2 >= len(inst))):
+            self.invalidate()
+            self._auto_rescan = True
+        if res and self.held not in {r[7] for r in res}:
+            real = [r for r in res if r[5] > 0]
+            self.held = max(real or res, key=lambda r: r[4] + r[5])[7]
+        res.sort(key=lambda r: (r[7] != self.held, -r[2]))
+        return [r[:7] for r in res]
+
+    def freeze_snapshot(self):
+        self._snap = {}
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is not None:
+                self._snap[obj] = (v[0], v[1])
+        return len(self._snap)
+
+    def freeze_apply(self):
+        n = 0
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            used, spare, _mags = v
+            if obj not in self._snap:
+                self._snap[obj] = (used, spare)
+                continue
+            used0, spare0 = self._snap[obj]
+            if used != used0 and self.proc.write(self.GUEST + obj + self.USED_OFF,
+                                                 used0.to_bytes(4, 'big')):
+                n += 1
+            if spare != spare0 and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
+                                                   spare0.to_bytes(4, 'big')):
+                n += 1
+        return n
+
+    def refill(self):
+        n = 0
+        for obj, _cname in self._instances():
+            v = self._read_ammo(obj)
+            if v is None:
+                continue
+            used, spare, _mags = v
+            if used and self.proc.write(self.GUEST + obj + self.USED_OFF, (0).to_bytes(4, 'big')):
+                n += 1
+            top = self._spare_max.get(obj, spare)
+            if spare < top and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
+                                               top.to_bytes(4, 'big')):
+                n += 1
+        return n
+
+    def set_native_flag(self, on):
+        return 0
+
+    def hint(self):
+        if not self.gw_cls:
+            return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
+                      'GearWeapon class not found — still loading, or a different build')
+        return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
+                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x4A4/+0x4AC（+0x4B0 弹匣数）',
+                  f'GObjects {self.info.get("objects", 0):,} objects · '
+                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x4A4/+0x4AC (+0x4B0 mags)')
+
+
+class GowjBackend(Gow3Backend):
+    """战争机器：审判（TU4 / COGBox rexglue 移植版）
+
+    槽位取自 GearsJ 自己的 cheats.cpp：GNames 0x8355A328、GObjects 0x8355A368，
+    UObject 布局文本 "32,40,44,52,64,68,60,68,84,104,8,0,1" —— 与 3 代完全一致
+    （name +44、class +52、super +64、children +68、next +60、property offset +84、
+    bool 掩码 +104、Outer +40）。
+
+    弹药字段不写死：连接时按属性表（UProperty 的 Outer 逐个比对）自己解析出
+    AmmoUsedCount / SpareAmmoCount / MagazineSize 的偏移，找不到就直接判连接失败，
+    绝不往猜出来的地址写东西。
+    """
+
+    exe = 'gowj.exe'
+    implemented = True
+    has_native = True              # 实测该作有 GearWeapon.bInfiniteSpareAmmo，按钮常驻
+
+    GNAMES = 0x8355A328
+    GOBJECTS = 0x8355A368
+
+    # 实测值：bInfiniteSpareAmmo 在 GearWeapon +0x2C8，掩码 0x00200000
+    FLAG_OFF = 0x2C8
+    INF_SPARE_BIT = 0x00200000
+    native_label = '游戏原生无限备弹标志\n切 bInfiniteSpareAmmo（+0x2C8 bit21）'
+    native_label_en = 'Native infinite reserve flag\nbInfiniteSpareAmmo (+0x2C8 bit21)'
+
+    OUTER_OFF = 40
+    PROP_OFF = 84
+    MASK_OFF = 104
+    PROP_CLS = ('IntProperty', 'ByteProperty', 'UInt32Property', 'BoolProperty')
+    NUM_FIELDS = ('AmmoUsedCount', 'SpareAmmoCount', 'MagazineSize', 'CriticalAmmoCount',
+                  'RemainingMags', 'Mags')
+    BOOL_FIELDS = ('bInfiniteSpareAmmo', 'bInfiniteAmmo')
+
+    def __init__(self):
+        super().__init__()
+        self.used_off = None
+        self.spare_off = None
+        self.mag_off = None
+        self.mags_off = None
+        self.flag_off = None
+        self.flag_mask = 0
+        self._note_zh = ''
+        self._note_en = ''
+
+    # ---------------- 属性表解析 ----------------
+    def _resolve_fields(self):
+        data = self._u32(self.GOBJECTS)
+        count = self._u32(self.GOBJECTS + 4) or 0
+        if not data or not (0 < count < 800000):
+            return False
+        raw = self.proc.read(self.GUEST + data, count * 4)
+        if not raw or len(raw) != count * 4:
+            return False
+        ptrs = [int.from_bytes(raw[i:i + 4], 'big') for i in range(0, len(raw), 4)]
+
+        clsname = {}
+        objs = []
+        for obj in ptrs:
+            if self.cancel:
+                return False
+            if not obj:
+                continue
+            head = self._rd(obj + self.NAME_OFF, 12)
+            if not head or len(head) != 12:
+                continue
+            nidx = int.from_bytes(head[0:4], 'big')
+            cls = int.from_bytes(head[8:12], 'big')
+            if not cls:
+                continue
+            cn = clsname.get(cls)
+            if cn is None:
+                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
+                clsname[cls] = cn
+            objs.append((obj, nidx, cls, cn))
+
+        # 武器类谱系：super 链能走到 GearWeapon 的那些类
+        hier = {self.gw_cls}
+        for obj, _nidx, _cls, cn in objs:
+            if cn != 'Class':
+                continue
+            c = obj
+            for _ in range(12):
+                if c == self.gw_cls:
+                    hier.add(obj)
+                    break
+                if not c:
+                    break
+                c = self._u32(c + self.SUPER_OFF)
+
+        found = {}
+        for obj, nidx, _cls, cn in objs:
+            if self.cancel:
+                return False
+            if cn not in self.PROP_CLS:
+                continue
+            nm = self._name(nidx)
+            if nm not in self.NUM_FIELDS and nm not in self.BOOL_FIELDS:
+                continue
+            outer = self._u32(obj + self.OUTER_OFF)
+            if not outer or outer not in hier:
+                continue
+            off = self._u32(obj + self.PROP_OFF)
+            if not off:
+                continue
+            mask = self._u32(obj + self.MASK_OFF) or 0
+            prev = found.get(nm)
+            if prev is None or (outer == self.gw_cls and prev[2] != self.gw_cls):
+                found[nm] = (off, mask, outer)
+
+        if 'AmmoUsedCount' not in found or 'SpareAmmoCount' not in found:
+            self._note_zh = '属性表里没找到 AmmoUsedCount / SpareAmmoCount'
+            self._note_en = 'AmmoUsedCount / SpareAmmoCount not found in the property table'
+            return False
+
+        self.used_off = found['AmmoUsedCount'][0]
+        self.spare_off = found['SpareAmmoCount'][0]
+        cap = found.get('MagazineSize') or found.get('CriticalAmmoCount')
+        self.mag_off = cap[0] if cap else None
+        mags = found.get('RemainingMags') or found.get('Mags')
+        self.mags_off = mags[0] if mags else None
+        flag = found.get('bInfiniteSpareAmmo') or found.get('bInfiniteAmmo')
+        self.flag_off = flag[0] if flag else None
+        self.flag_mask = flag[1] if flag else 0
+
+        self.USED_OFF = self.used_off
+        self.SPARE_OFF = self.spare_off
+        if self.flag_off:
+            self.FLAG_OFF = self.flag_off
+            self.INF_SPARE_BIT = self.flag_mask
+        zh = (f'已用 +0x{self.used_off:X}、备弹 +0x{self.spare_off:X}'
+              + (f'、容量 +0x{self.mag_off:X}' if self.mag_off else '（无容量字段）'))
+        en = (f'used +0x{self.used_off:X}, reserve +0x{self.spare_off:X}'
+              + (f', magazine +0x{self.mag_off:X}' if self.mag_off else ' (no magazine field)'))
+        if self.flag_off:
+            zh += f'、原生位 +0x{self.flag_off:X} 掩码 0x{self.flag_mask:08X}'
+            en += f', native flag +0x{self.flag_off:X} mask 0x{self.flag_mask:08X}'
+        self._note_zh, self._note_en = zh, en
+        return True
+
+    def _after_connect(self):
+        self.gw_cls = self._find_class('GearWeapon')
+        if not self.gw_cls:
+            self._note_zh = '没找到 GearWeapon 类（可能还在读地图）'
+            self._note_en = 'GearWeapon class not found (the level may still be loading)'
+            self.fail(self._note_zh, self._note_en)
+            return False
+        if self.cancel:
+            return False
+        if not self._resolve_fields():
+            self.fail(self._note_zh or '弹药字段识别失败', self._note_en or 'Ammo fields not resolved')
+            return False
+        count = self._u32(self.GOBJECTS + 4) or 0
+        self.info = dict(objects=count, gearweapon=self.gw_cls)
+        # 属性表里真有这个位才让按钮生效（万一换个版本没有，按钮点了也只是空转）
+        self.has_native = self.flag_off is not None
+        self.invalidate()
+        return 0 < count < 800000
+
+    def set_native_flag(self, on):
+        if not self.flag_off:          # 没读到属性就不写，绝不动猜出来的地址
+            return 0
+        return super().set_native_flag(on)
+
+    def _read_ammo(self, obj):
+        u = self._rd(obj + self.used_off, 4)
+        s = self._rd(obj + self.spare_off, 4)
+        if not u or not s or len(u) != 4 or len(s) != 4:
+            return None
+        used = int.from_bytes(u, 'big')
+        spare = int.from_bytes(s, 'big')
+        if used > 1000000 or spare > 1000000:
+            return None
+        mag = 0
+        if self.mag_off:
+            m = self._rd(obj + self.mag_off, 4)
+            if m and len(m) == 4:
+                mag = int.from_bytes(m, 'big')
+                if mag > 1000000:
+                    mag = 0
+        if not mag and self.mags_off:
+            mm = self._rd(obj + self.mags_off, 4)
+            if mm and len(mm) == 4:
+                mags = int.from_bytes(mm, 'big')
+                if 0 < mags < 1000 and spare:
+                    mag = spare // mags
+        if not mag:
+            mag = max(spare, used, 1)     # 容量未知时用它兜底，只影响“弹匣 x/y”的显示
+        flag = 0
+        if self.flag_off:
+            f = self._rd(obj + self.flag_off, 4)
+            if f and len(f) == 4:
+                flag = int.from_bytes(f, 'big')
+        return used, mag, spare, flag
+
+    def hint(self):
+        if not self.gw_cls:
+            return tr(f'未连接：{self._note_zh or "等待 gowj.exe"}',
+                      f'Not connected: {self._note_en or "waiting for gowj.exe"}')
+        return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
+                  f'GearWeapon 类 0x{self.gw_cls:X}｜{self._note_zh}',
+                  f'GObjects {self.info.get("objects", 0):,} objects · '
+                  f'GearWeapon class 0x{self.gw_cls:X} | {self._note_en}')
+
+
+class PlaceholderBackend(BaseBackend):
+    def __init__(self, exe, need):
+        super().__init__()
+        self.exe = exe
+        self._need = need
+
+    def _after_connect(self):
+        return True
+
+    def hint(self):
+        return '已连接进程，但尚未实现：' + self._need
+
+
+GAMES = [
+    dict(key='gow2', title='战争机器 2', title_en='Gears of War 2', sub='Gears of War 2',
+         factory=Gow2Backend),
+    dict(key='gow3', title='战争机器 3', title_en='Gears of War 3', sub='Gears of War 3',
+         factory=Gow3Backend),
+    dict(key='gowj', title='战争机器：审判', title_en='Gears of War: Judgment',
+         sub='Gears of War: Judgment', factory=GowjBackend),
+]
+
+
+# --------------------------------------------------------------------------- #
+#  工作线程
+# --------------------------------------------------------------------------- #
+class Worker(QThread):
+    rowsReady = pyqtSignal(list)
+    stateChanged = pyqtSignal(bool, int)
+    logLine = pyqtSignal(str)
+    lostGame = pyqtSignal()
+
+    def __init__(self, backend, parent=None):
+        super().__init__(parent)
+        self.backend = backend
+        self._lock = threading.Lock()
+        self._cmds = deque()
+        self._stop = False
+        self.freeze = False
+        self.refill = False
+        self.native_on = False
+        self.visible = True
+        self.last_reason = ''       # 断开/失败的原因，给界面决定提示文案
+
+    def set_visible(self, on):
+        self.visible = bool(on)
+
+    def do_connect(self):
+        self._push('connect')
+
+    def do_disconnect(self):
+        self._push('disconnect')
+
+    def do_cancel(self):
+        # 直接置标志，不走命令队列：连接/扫描正在这个线程里跑，队列要等它结束才读
+        self.backend.cancel = True
+
+    def do_native(self, on):
+        self._push('native', on)
+
+    def do_freeze_on(self):
+        self._push('freeze_on')
+
+    def set_modes(self, freeze, refill):
+        with self._lock:
+            self.freeze = freeze
+            self.refill = refill
+
+    def stop(self):
+        self._stop = True
+        self.backend.cancel = True
+
+    def _push(self, kind, value=None):
+        with self._lock:
+            self._cmds.append((kind, value))
+
+    def _take(self):
+        with self._lock:
+            return self._cmds.popleft() if self._cmds else None
+
+    def run(self):
+        last_alive = 0.0
+        last_rows = 0.0
+        while not self._stop:
+            cmd = self._take()
+            while cmd is not None:
+                try:
+                    self._handle(cmd)
+                except Exception as exc:
+                    self.logLine.emit(tr(f'操作异常：{exc}', f'Operation error: {exc}'))
+                cmd = self._take()
+
+            b = self.backend
+            active = self.freeze or self.refill
+            if b.proc:
+                now = time.time()
+                if now - last_alive > 1.0:
+                    last_alive = now
+                    if not b.alive():
+                        b.disconnect()
+                        self.last_reason = 'lost'
+                        self.stateChanged.emit(False, 0)
+                        self.lostGame.emit()
+                        break
+                try:
+                    if b.implemented:
+                        # 只有开关打开时才做周期性写回，平时一秒钟一个周期也够用
+                        if self.freeze:
+                            b.freeze_apply()
+                        if self.refill:
+                            b.refill()
+                        # 表格只在对着这个游戏面板、或开关生效时才刷新；
+                        # 但面板不在前台（最小化/切到游戏）也要低频读一次，让换关卡的失效能在后台被发现
+                        if active or now - last_rows > (1.0 if self.visible else 2.0):
+                            last_rows = now
+                            rs = b.rows()
+                            if self.visible or active:
+                                self.rowsReady.emit(rs)
+                            if getattr(b, '_auto_rescan', False):
+                                b._auto_rescan = False
+                                self.logLine.emit(tr(
+                                    '检测到武器对象失效（估计换关卡了），已自动重扫',
+                                    'Weapon objects went stale (level change?) — rescanned automatically'))
+                except Exception as exc:
+                    self.logLine.emit(tr(f'读取异常：{exc}', f'Read error: {exc}'))
+            self.msleep(150 if active else 320)
+
+    def _handle(self, cmd):
+        kind, value = cmd
+        b = self.backend
+        if kind == 'connect':
+            self.freeze = False
+            self.refill = False
+            self.native_on = False       # 新连接一律从“无作弊”状态开始
+            ok = b.connect()
+            if not ok:
+                self.last_reason = 'fail'
+                self.stateChanged.emit(False, 0)
+                self.rowsReady.emit([])
+                self.logLine.emit(tr('连接失败：没找到游戏进程（或已取消）',
+                                     'Connect failed: game process not found (or cancelled)'))
+                return
+            self.logLine.emit(tr(f'正在扫描武器对象…（PID {b.proc.pid}）',
+                                 f'Scanning weapon objects… (PID {b.proc.pid})'))
+            rs = b.rows()            # 首次扫描约 5 秒，期间可以点按钮取消
+            if b.cancel:
+                b.cancel = False
+                b.disconnect()
+                self.last_reason = 'cancel'
+                self.stateChanged.emit(False, 0)
+                self.rowsReady.emit([])
+                self.logLine.emit(tr('已取消连接', 'Connection cancelled'))
+                return
+            self.stateChanged.emit(True, b.proc.pid)
+            self.logLine.emit(tr(f'已连接 PID {b.proc.pid}｜{b.hint()}',
+                                 f'Connected — PID {b.proc.pid} | {b.hint()}'))
+            self.rowsReady.emit(rs)
+        elif kind == 'cancel':
+            b.cancel = True
+            self.logLine.emit(tr('正在取消连接…', 'Cancelling…'))
+        elif kind == 'disconnect':
+            if self.native_on and b.proc and b.implemented:
+                b.set_native_flag(False)
+                self.native_on = False
+            b.disconnect()
+            self.freeze = False
+            self.refill = False
+            self.last_reason = 'disconnect'
+            self.stateChanged.emit(False, 0)
+            self.rowsReady.emit([])
+            self.logLine.emit(tr('已断开', 'Disconnected'))
+        elif kind == 'native' and b.proc:
+            n = b.set_native_flag(bool(value))
+            self.native_on = bool(value)
+            self.logLine.emit(tr(f'原生无限备弹标志 {"置位" if value else "清除"}，改动 {n} 处',
+                                 f'Native infinite reserve flag {"set" if value else "cleared"} '
+                                 f'— {n} locations'))
+        elif kind == 'freeze_on' and b.proc:
+            n = b.freeze_snapshot()
+            self.logLine.emit(tr(f'无限子弹已开启：冻结 {n} 把武器的弹药数值',
+                                 f'Infinite ammo on — {n} weapons frozen'))
+
+
+# --------------------------------------------------------------------------- #
+#  面板
+# --------------------------------------------------------------------------- #
+TOGGLE_ON = ('background:#1b7f3f; border:1px solid #35d06a; color:#eafff0;'
+             'border-radius:8px; padding:9px 16px; font-size:14px; font-weight:600;')
+TOGGLE_OFF = ('background:#7d2323; border:1px solid #e05a5a; color:#ffecec;'
+              'border-radius:8px; padding:9px 16px; font-size:14px; font-weight:600;')
+
+
+class ToggleButton(QPushButton):
+    """一眼能看出开/关的大按钮：开=绿，关=红。"""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(44)
+        self.toggled.connect(self._restyle)
+        self._restyle(self.isChecked())
+
+    def _restyle(self, on):
+        self.setStyleSheet(TOGGLE_ON if on else TOGGLE_OFF)
+
+
+class GamePanel(QWidget):
+    COLS = ['地址', '类型', '已用', '弹匣', '余量', '备弹', '原生标志']
+
+    def __init__(self, backend, parent=None):
+        super().__init__(parent)
+        self.backend = backend
+        self.connected = False
+        self.pid = 0
+        self.phase = 'idle'        # idle / connecting / cancelling / connected / disconnecting
+        self._last_rows = []
+        self._build()
+        self.worker = Worker(backend, self)
+        self.worker.rowsReady.connect(self.on_rows)
+        self.worker.stateChanged.connect(self.on_state)
+        self.worker.logLine.connect(self.say)
+        self.worker.lostGame.connect(self.on_lost)
+        self.worker.start()
+        self.apply_lang()
+
+    def _build(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        head = QHBoxLayout()
+        self.lbl_state = QLabel()
+        self.lbl_state.setObjectName('dot')
+        self.lbl_state.setStyleSheet('color:#e05555;')
+        self.btn_connect = QPushButton()
+        self.btn_connect.clicked.connect(self.toggle_connect)
+        head.addWidget(self.lbl_state)
+        head.addStretch(1)
+        head.addWidget(self.btn_connect)
+        lay.addLayout(head)
+
+        self._box = QGroupBox()
+        g = QGridLayout(self._box)
+        g.setContentsMargins(14, 18, 14, 14)
+        g.setHorizontalSpacing(12)
+        g.setVerticalSpacing(10)
+
+        self.chk_freeze = ToggleButton('')
+        self.chk_freeze.toggled.connect(self.on_freeze)
+        g.addWidget(self.chk_freeze, 0, 0, 1, 3)
+
+        self.chk_refill = ToggleButton('')
+        self.chk_refill.toggled.connect(self.on_refill)
+        g.addWidget(self.chk_refill, 1, 0, 1, 3)
+
+        # 只有真正有可用原生位的作品才建这个按钮；没有就完全不建
+        self._grid = g
+        self.chk_native = None
+        self._sync_native_button()
+
+        g.setColumnStretch(2, 1)
+        lay.addWidget(self._box)
+
+        self.lbl_weapons = QLabel()
+        self.lbl_weapons.setObjectName('weapons')
+        self.lbl_weapons.setWordWrap(True)
+        lay.addWidget(self.lbl_weapons)
+
+        self.lbl_hint = QLabel()
+        self.lbl_hint.setObjectName('sub')
+        self.lbl_hint.setWordWrap(True)
+        lay.addWidget(self.lbl_hint)
+        lay.addStretch(1)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(200)
+        self.log.setFixedHeight(96)
+        lay.addWidget(self.log)
+
+        self.set_controls_enabled(False)
+
+    # ---------------- 语言 ----------------
+    def apply_lang(self):
+        self._box.setTitle(tr('弹药（点一下切换，绿=开 红=关）',
+                              'Ammo (click to toggle — green = on, red = off)'))
+        self.chk_freeze.setText(tr('无限子弹\n数值冻结在开启这一刻',
+                                   'Infinite ammo\nFreezes the count when you switch it on'))
+        self.chk_refill.setText(tr('自动补满\n弹匣归零已用、备弹推回满值',
+                                   'Auto refill\nZeroes rounds used, tops the reserve up'))
+        if self.chk_native is not None:
+            self.chk_native.setText(self.backend.native_text())
+        self._refresh_connect()
+        self._refresh_state()
+        self._refresh_hint()
+        if self._last_rows:
+            self.on_rows(self._last_rows)
+        else:
+            self.lbl_weapons.setText(tr('未连接', 'Not connected'))
+
+    def _refresh_connect(self):
+        if self.phase == 'connecting':
+            text = tr('连接中…（点一下取消）', 'Connecting… (click to cancel)')
+        elif self.phase == 'cancelling':
+            text = tr('正在取消…', 'Cancelling…')
+        elif self.phase == 'disconnecting':
+            text = tr('断开中…', 'Disconnecting…')
+        elif self.connected:
+            text = tr('断开', 'Disconnect')
+        else:
+            text = tr('连接游戏', 'Connect')
+        self.btn_connect.setText(text)
+        self.btn_connect.setEnabled(self.phase not in ('cancelling', 'disconnecting'))
+
+    def _refresh_state(self):
+        if self.connected:
+            self.lbl_state.setText(tr(f'●  已连接 PID {self.pid}', f'●  Connected — PID {self.pid}'))
+            self.lbl_state.setStyleSheet('color:#43c463;')
+        else:
+            self.lbl_state.setText(tr('●  未连接', '●  Not connected'))
+            self.lbl_state.setStyleSheet('color:#e05555;')
+
+    def _refresh_hint(self):
+        exe = self.backend.exe
+        reason = getattr(self.worker, 'last_reason', '') if hasattr(self, 'worker') else ''
+        if self.connected:
+            self.lbl_hint.setText(self.backend.hint())
+            self.lbl_hint.setStyleSheet('')
+        elif reason == 'fail':
+            self.lbl_hint.setText(tr('连接失败：', 'Connection failed: ') + self.backend.fail_text())
+            self.lbl_hint.setStyleSheet('color:#e08585;')
+        elif reason == 'cancel':
+            self.lbl_hint.setText(tr('已取消连接', 'Connection cancelled'))
+            self.lbl_hint.setStyleSheet('color:#bbb;')
+        elif reason == 'lost':
+            self.lbl_hint.setText(tr(f'游戏进程已退出，重新启动 {exe} 后再点连接',
+                                     f'The game exited — restart {exe}, then connect again'))
+            self.lbl_hint.setStyleSheet('color:#e0a050;')
+        else:
+            self.lbl_hint.setText(tr(f'等待 {exe} 启动', f'Waiting for {exe}'))
+            self.lbl_hint.setStyleSheet('')
+
+    # ---------------- 原生标志按钮 ----------------
+    def _sync_native_button(self):
+        """按后端当前状态建 / 拆“原生标志”按钮。
+
+        3 代是构造时就有的；审判要连上游戏、读到属性表之后才知道有没有这个位，
+        所以连接成功后还要再同步一次。
+        """
+        want = bool(getattr(self.backend, 'has_native', False))
+        if want and self.chk_native is None:
+            self.chk_native = ToggleButton(self.backend.native_text())
+            self.chk_native.toggled.connect(self.on_native)
+            self._grid.addWidget(self.chk_native, 2, 0, 1, 3)
+            self.chk_native._restyle(False)
+            self.chk_native.setEnabled(self.connected and self.backend.implemented)
+        elif not want and self.chk_native is not None:
+            self.chk_native.blockSignals(True)
+            self.chk_native.setParent(None)
+            self.chk_native.deleteLater()
+            self.chk_native = None
+
+    def set_controls_enabled(self, on):
+        for w in (self.chk_freeze, self.chk_refill):
+            w.setEnabled(on and self.backend.implemented)
+        if self.chk_native is not None:
+            self.chk_native.setEnabled(on and self.backend.implemented)
+        self.btn_connect.setEnabled(True)
+
+    def say(self, text):
+        self.log.appendPlainText(f'{time.strftime("%H:%M:%S")}  {text}')
+
+    def toggle_connect(self):
+        if self.phase == 'connecting':
+            self.worker.do_cancel()
+            self.phase = 'cancelling'
+            self._refresh_connect()
+            return
+        if self.connected:
+            self.worker.do_disconnect()
+            self.reset_toggles()
+            self.phase = 'disconnecting'
+            self._refresh_connect()
+            return
+        self.phase = 'connecting'
+        self._refresh_connect()
+        self.say(tr('正在连接…', 'Connecting…'))
+        self.worker.do_connect()
+
+    def on_state(self, ok, pid):
+        self.connected = ok
+        self.pid = pid or 0
+        self.phase = 'connected' if ok else 'idle'
+        self._sync_native_button()          # 审判这类“连上才知道有没有原生位”的，在这里长按钮
+        self._refresh_connect()
+        self._refresh_state()
+        if not ok:
+            self.lbl_weapons.setText(tr('未连接', 'Not connected'))
+            self._last_rows = []
+            self.reset_toggles()
+        self._refresh_hint()
+        self.set_controls_enabled(ok)
+
+    def reset_toggles(self):
+        """断开/游戏退出/连接失败时，把所有作弊开关复位成红色。"""
+        for w in (self.chk_freeze, self.chk_refill, self.chk_native):
+            if w is None:
+                continue
+            # 屏蔽 toggled 是为了不触发“写内存”的槽函数，但颜色是靠 toggled 驱动的，
+            # 所以复位后要手动刷一次样式，否则按钮会一直是绿的
+            w.blockSignals(True)
+            w.setChecked(False)
+            w.blockSignals(False)
+            w._restyle(False)
+        self.worker.set_modes(False, False)
+        self.worker.native_on = False
+
+    def on_lost(self):
+        self.phase = 'idle'
+        self.connected = False
+        self._refresh_connect()
+        self._refresh_hint()
+        self.reset_toggles()
+        self.say(tr('游戏进程已退出，作弊开关已全部关闭',
+                    'The game exited — all cheats were switched off'))
+
+    def on_rows(self, rows):
+        if not self.connected:
+            return
+        self._last_rows = rows
+        if not rows:
+            self.lbl_weapons.setText(tr('没找到武器对象', 'No weapon objects found'))
+            return
+        held = rows[0]                      # 已按「已用发数」降序，第一行就是手上那把
+        _addr, name, used, mag, left, spare, native = held
+        if LANG == 'zh':
+            text = (f'已接管 <b>{len(rows)}</b> 把武器　｜　手持 <b>{name}</b>：'
+                    f'弹匣 <b>{left}/{mag}</b>　备弹 <b>{spare}</b>　合计 <b>{left + spare}</b>')
+            if self.chk_native is not None:
+                text += f'　原生标志 {"开" if native else "关"}'
+        else:
+            text = (f'<b>{len(rows)}</b> weapons tracked　|　holding <b>{name}</b>: '
+                    f'mag <b>{left}/{mag}</b>　reserve <b>{spare}</b>　total <b>{left + spare}</b>')
+            if self.chk_native is not None:
+                text += f'　native flag {"on" if native else "off"}'
+        self.lbl_weapons.setText(text)
+
+    def on_freeze(self, state):
+        on = bool(state) and self.connected
+        self.worker.set_modes(on, self.chk_refill.isChecked())
+        if on:
+            self.worker.do_freeze_on()      # 取基准值在工作线程里做
+        else:
+            self.say(tr('无限子弹已关闭', 'Infinite ammo off'))
+
+    def on_refill(self, state):
+        on = bool(state) and self.connected
+        self.worker.set_modes(self.chk_freeze.isChecked() and self.connected, on)
+        self.say(tr('自动补满已开启', 'Auto refill on') if on
+                 else tr('自动补满已关闭', 'Auto refill off'))
+
+    def on_native(self, state):
+        if self.connected:
+            self.worker.do_native(bool(state))
+
+    def is_locked(self):
+        # 连上游戏就锁住切换，不用等作弊开关
+        return bool(self.connected)
+
+    def shutdown(self):
+        self.worker.stop()
+        self.worker.wait(4000)
+        self.backend.disconnect()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.worker.set_visible(True)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.worker.set_visible(False)
+
+
+# --------------------------------------------------------------------------- #
+#  主窗口
+# --------------------------------------------------------------------------- #
+STYLE = """
+QMainWindow, QWidget { background: #1b1d21; color: #e6e6e6; font-size: 13px;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif; }
+QListWidget { background: #22252b; border: 1px solid #33373f; border-radius: 8px; outline: none; }
+QListWidget::item { padding: 12px 10px; border-radius: 6px; }
+QListWidget::item:selected { background: #2f6fd0; color: white; }
+QGroupBox { border: 1px solid #33373f; border-radius: 8px; margin-top: 14px; padding-top: 10px; }
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; color: #9fb6d6; }
+QPushButton { background: #2f6fd0; border: none; border-radius: 6px; padding: 7px 14px; color: white; }
+QPushButton:hover { background: #3c80e6; }
+QPushButton:disabled { background: #3a3f47; color: #7d838d; }
+QPushButton#ghost { background: #2a2e35; }
+QPushButton#ghost:hover { background: #343941; }
+QTableWidget { background: #22252b; border: 1px solid #33373f; border-radius: 8px;
+    gridline-color: #2c3037; alternate-background-color: #262a31; }
+QTableWidget::item { padding: 3px 8px; }
+QHeaderView::section { background: #2a2e35; border: none; padding: 6px; color: #9fb6d6; }
+QPlainTextEdit { background: #15171a; border: 1px solid #33373f; border-radius: 8px; color: #9aa3ad; }
+QLabel#title { font-size: 20px; font-weight: 600; }
+QLabel#sub { color: #8b93a1; }
+QLabel#dot { font-size: 15px; }
+QLabel#weapons { background:#22252b; border:1px solid #33373f; border-radius:8px;
+    padding:12px 14px; font-size:14px; line-height:150%; }
+"""
+
+
+CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'GearsTrainer.json')
+CFG_OLD = os.path.join(os.path.dirname(os.path.abspath(__file__)), '战争机器修改器.配置.json')
+
+
+def _cfg_read():
+    for path in (CFG_PATH, CFG_OLD):        # 老文件里的设置接着用
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return {}
+
+
+def _cfg_write():
+    try:
+        with open(CFG_PATH, 'w', encoding='utf-8') as f:
+            json.dump({'game': LAST_GAME, 'lang': LANG}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+LAST_GAME = ''
+
+
+def bootstrap_config():
+    global LANG, LAST_GAME
+    data = _cfg_read()
+    if data.get('lang') in ('zh', 'en'):
+        LANG = data['lang']
+    LAST_GAME = str(data.get('game') or '')
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self._tr = []                       # [(widget, 中文, English)]
+        self.setWindowTitle(tr('战争机器 修改器', 'Gears of War Trainer'))
+        self.resize(940, 660)
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+
+        head = QHBoxLayout()
+        title = QLabel(tr('战争机器 修改器', 'Gears of War Trainer'))
+        title.setObjectName('title')
+        head.addWidget(title)
+        self._reg(title, '战争机器 修改器', 'Gears of War Trainer')
+        head.addStretch(1)
+        self.btn_lang = QPushButton(tr('English', '中文'))
+        self.btn_lang.setObjectName('ghost')
+        self.btn_lang.setFixedWidth(88)
+        self.btn_lang.clicked.connect(self.toggle_lang)
+        head.addWidget(self.btn_lang)
+        self.btn_about = QPushButton(tr('关于', 'About'))
+        self.btn_about.setObjectName('ghost')
+        self.btn_about.setFixedWidth(88)
+        self.btn_about.clicked.connect(self.show_about)
+        head.addWidget(self.btn_about)
+        outer.addLayout(head)
+
+        sub = QLabel(tr('只改弹药，不碰血量／位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
+                        'Ammo only — no health, position, damage or code patching. '
+                        'Memory work runs on a background thread, so the UI stays smooth.'))
+        sub.setObjectName('sub')
+        sub.setWordWrap(True)
+        outer.addWidget(sub)
+        self._reg(sub, '只改弹药，不碰血量／位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
+                 'Ammo only — no health, position, damage or code patching. '
+                 'Memory work runs on a background thread, so the UI stays smooth.')
+
+        split = QSplitter()
+        split.setChildrenCollapsible(False)
+        self.list = QListWidget()
+        self.list.setFixedWidth(230)
+        self.panels = {}
+        self._guard = False
+        self.stack = QStackedWidget()
+
+        for g in GAMES:
+            backend = g['factory']()
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, g['key'])
+            self.list.addItem(item)
+            panel = GamePanel(backend)
+            self.stack.addWidget(panel)
+            self.panels[g['key']] = panel
+        self._fill_game_list()
+
+        self.list.currentRowChanged.connect(self.on_row_changed)
+        keys = [g['key'] for g in GAMES]
+        self.list.setCurrentRow(keys.index(LAST_GAME) if LAST_GAME in keys else 1)
+        split.addWidget(self.list)
+        split.addWidget(self.stack)
+        split.setStretchFactor(1, 1)
+        outer.addWidget(split, 1)
+
+        tip = QLabel()
+        tip.setObjectName('sub')
+        tip.setWordWrap(True)
+        outer.addWidget(tip)
+        self._tip = tip
+        self._set_tip()
+
+    # ---------------- 语言 ----------------
+    def _reg(self, widget, zh, en):
+        self._tr.append((widget, zh, en))
+
+    def _set_tip(self):
+        self._tip.setText(tr(
+            '只改弹药。2 代 / 审判的弹药字段在连接时按各自的对象属性表识别，'
+            '识别不到就直接报错、不会往猜出来的地址写；关闭窗口不影响已置上的标志位。',
+            'Ammo only. For Gears 2 / Judgment the field offsets are resolved from each '
+            "game's own property table on connect; if they can't be found the app refuses "
+            'instead of writing to a guessed address. Closing the window keeps flags set.'))
+
+    def _fill_game_list(self):
+        for i, g in enumerate(GAMES):
+            item = self.list.item(i)
+            if item is not None:
+                item.setText(f"{tr(g['title'], g['title_en'])}\n{g['sub']}")
+
+    def toggle_lang(self):
+        global LANG
+        LANG = 'en' if LANG == 'zh' else 'zh'
+        _cfg_write()
+        self.apply_lang()
+
+    def apply_lang(self):
+        self.setWindowTitle(tr('战争机器 修改器', 'Gears of War Trainer'))
+        self.btn_lang.setText(tr('English', '中文'))
+        self.btn_about.setText(tr('关于', 'About'))
+        for widget, zh, en in self._tr:
+            widget.setText(tr(zh, en))
+        self._fill_game_list()
+        self._set_tip()
+        for panel in self.panels.values():
+            panel.apply_lang()
+
+    # ---------------- 关于 ----------------
+    def show_about(self):
+        QMessageBox.about(
+            self, tr('关于', 'About'),
+            f"<b>{tr('战争机器 修改器', 'Gears of War Trainer')}</b> "
+            f"v{APP_VERSION}<br><br>"
+            f"{tr('开发者', 'Developer')}: <b>{AUTHOR}</b><br>"
+            f"GitHub: <a href='{REPO_URL}'>{REPO_URL}</a><br><br>"
+            f"{tr('只改弹药数值，不动代码段。仅用于单机／合作模式自娱。',
+                  'Changes ammo values only, never patches code. '
+                  'For single-player / co-op use on your own saves.')}")
+
+    def on_row_changed(self, row):
+        """有作弊开关开着时，禁止切到别的游戏，避免两套写回互相冲突。"""
+        global LAST_GAME
+        if row < 0 or self._guard:
+            return
+        cur = self.stack.currentIndex()
+        if cur >= 0 and cur != row:
+            panel = self.stack.widget(cur)
+            if panel is not None and panel.is_locked():
+                self._guard = True
+                self.list.setCurrentRow(cur)
+                self._guard = False
+                panel.say(tr('还没断开连接，已阻止切换游戏',
+                             'Still connected — switching games is blocked'))
+                QMessageBox.information(
+                    self, tr('先断开连接', 'Disconnect first'),
+                    tr('当前游戏还连着（改内存的线程在跑）。\n'
+                       '为避免两个面板同时操作游戏，请先点「断开」再切换游戏。',
+                       'The current game is still connected (a worker thread is writing).\n'
+                       'Click "Disconnect" before switching to another game.'))
+                return
+        self.stack.setCurrentIndex(row)
+        item = self.list.item(row)
+        if item is not None:
+            LAST_GAME = item.data(Qt.ItemDataRole.UserRole)
+            _cfg_write()
+
+    def closeEvent(self, event):
+        for p in self.panels.values():
+            p.shutdown()
+        super().closeEvent(event)
+
+
+def main():
+    bootstrap_config()                 # 语言 / 上次选的作品
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    for fam in ('Microsoft YaHei UI', 'Microsoft YaHei', 'SimHei'):
+        if fam in QFontDatabase.families():
+            app.setFont(QFont(fam, 10))
+            break
+    app.setStyleSheet(STYLE)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()
+
+
+
+
+
+
+
+
+
+
