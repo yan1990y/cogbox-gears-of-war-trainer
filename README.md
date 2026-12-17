@@ -22,6 +22,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 > 仅限单机 / 合作模式、在自己的存档上自娱。不要在联机对局里使用。
 
+![GearsTrainer 界面：左侧三作列表，中间三个作弊开关（红=关，开时变绿），右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
+
 ### 功能
 
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
@@ -127,6 +129,8 @@ memory the emulator maps into the game process. All memory work happens on a
 worker thread, so walking a couple hundred thousand objects never freezes the UI.
 
 > Single-player / co-op on your own saves only. Do not use it online.
+
+![GearsTrainer UI: game list on the left, three cheat switches in the middle (red = off, green = on), connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
 
 ### Features
 
