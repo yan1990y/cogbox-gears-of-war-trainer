@@ -152,8 +152,10 @@ class BaseBackend:
             self.proc = GuestProcess(pid)
         except OSError:
             self.proc = None
-            self.fail(f'打不开 {self.exe}（PID {pid}），可能需要管理员权限',
-                      f"Can't open {self.exe} (PID {pid}) — try running as administrator")
+            self.fail(f'打不开 {self.exe}（PID {pid}）：权限不足或进程刚退出'
+                      f'（游戏以管理员运行时，修改器也要同级权限）',
+                      f"Can't open {self.exe} (PID {pid}) — not enough privileges, or the "
+                      f"process just exited (match the game's elevation if it runs as admin)")
             return False
         try:
             ok = self._after_connect()

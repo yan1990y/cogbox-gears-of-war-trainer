@@ -44,7 +44,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 不是 Cheat Engine 那种数值扫描，也不改代码段。模拟器把 guest 的 `GNames` / `GObjects`
 表映射进了游戏进程，所以工具可以像引擎自己一样去遍历对象表：
 
-1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（要和游戏同级权限，通常是管理员）。
+1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（和游戏同级权限即可，普通启动一般不拦）。
 2. 遍历 `UObject` 表，顺着 `UProperty` 的属性元数据（`+84` 偏移、`+104` bool 掩码）
    解析出 `GearWeapon` 类谱系上的弹药字段。
 3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值，补满就是把“已用”清零、备弹推满。
@@ -77,7 +77,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 - Windows 10 / 11
 - Python 3.10+（实测 3.12）
 - `PyQt6`
-- 游戏已在运行，并且修改器以同级或更高权限启动，否则 `OpenProcess` 会失败
+- 游戏已在运行。修改器和游戏用同样的权限启动就行：正常双击即可，**不需要管理员**；
+  只有当游戏本身以管理员身份运行时，修改器才要跟着提权（否则打不开进程）
 
 ```
 pip install PyQt6
@@ -154,7 +155,7 @@ No Cheat Engine-style value scan, no code patches. The emulator maps the guest's
 graph the same way the engine does:
 
 1. Find `gow2.exe` / `gow3.exe` / `gowj.exe` and open it (same privilege level as
-   the game — usually administrator).
+   the game — normally a plain launch works).
 2. Walk the `UObject` table and follow `UProperty` metadata (`+84` offset,
    `+104` bool mask) to resolve the ammo fields on the `GearWeapon` hierarchy.
 3. Read and write those fields directly: freezing keeps writing the baseline
@@ -191,8 +192,9 @@ Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
 - Windows 10 / 11
 - Python 3.10+ (tested with 3.12)
 - `PyQt6`
-- The game running, and the trainer started with equal or higher privileges,
-  otherwise `OpenProcess` fails
+- The game running. Run the trainer at the same privilege level as the game:
+  a normal double-click is enough — **no administrator needed**. Only elevate if
+  the game itself runs as administrator, otherwise `OpenProcess` fails
 
 ```
 pip install PyQt6
