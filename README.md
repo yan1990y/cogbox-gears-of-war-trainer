@@ -1,156 +1,234 @@
 # cogbox-gears-of-war-trainer
 
-Unofficial memory trainer for COGBox. Currently supports **Gears of War 2**,
-**Gears of War 3** and **Gears of War: Judgment**, for single-player testing only.
+非官方 COGBox 内存修改器，只改弹药：支持《战争机器 2》《战争机器 3》《战争机器：审判》，仅用于单机自测。
+Unofficial memory trainer for COGBox — ammo only. Supports Gears of War 2, Gears of War 3 and Gears of War: Judgment, for single-player testing only.
 Not affiliated with COGBox or Xbox Game Studios.
 
-A small, ammo-only trainer for the **COGBox / rexglue** PC builds. PyQt6
-single-file GUI, runs on Windows, reads the Xbox 360 guest memory the emulator
-maps into the game process.
+**[中文](#zh)** ｜ **[English](#en)**
 
-> Single-player / co-op use on your own saves only. Do not use it online.
+---
 
-## Features
+<a id="zh"></a>
 
-| Feature | GOW2 | GOW3 | GOWJ |
+## 中文
+
+**目录：** [这是什么](#zh-what) ｜ [功能](#zh-features) ｜ [原理](#zh-how) ｜ [字段与槽位](#zh-offsets) ｜ [运行要求](#zh-req) ｜ [使用](#zh-usage) ｜ [已知限制](#zh-limits) ｜ [许可](#zh-license)
+
+### 这是什么 <a id="zh-what"></a>
+
+给 **COGBox / rexglue** 移植版《战争机器》做的一个小工具，单文件 PyQt6 界面，在 Windows 上跑。
+它只做一件事：**改弹药**——无限子弹、自动补满，以及在游戏本身支持的作品上打开原生的“无限备弹”标志位。
+
+不碰血量、坐标、伤害，也不打代码补丁；读的是模拟器映射进游戏进程的 Xbox 360 guest 内存。
+所有内存读写都在后台线程里做，界面不会因为扫描二十万个对象而卡住。
+
+> 仅限单机 / 合作模式、在自己的存档上自娱。不要在联机对局里使用。
+
+### 功能 <a id="zh-features"></a>
+
+| 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
-| Infinite ammo (freeze the count) | ✅ | ✅ | ✅ |
-| Auto refill (zero rounds used, top up reserve) | ✅ | ✅ | ✅ |
-| Native "infinite spare ammo" flag | — (does not exist) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+| 无限子弹（冻结开启这一刻的数值） | ✅ | ✅ | ✅ |
+| 自动补满（已用归零、备弹推满） | ✅ | ✅ | ✅ |
+| 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-- Ammo only — never touches health, position, damage, or the code section.
-- All memory work runs on a worker thread, so the window never freezes.
-- Weapon instances are scanned once on connect, then cached; if the game
-  rebuilds them (level change / reload) the trainer notices and rescans.
-- Connecting locks the game selector so two panels can never write at once.
-- Disconnect / game exit / failed connect resets every cheat switch.
-- Remembers the last game and the UI language (`zh` / `en`) in `GearsTrainer.json`
-  next to the script.
+除了三个作弊开关，界面本身还有这些行为：
 
-## How it works
+- 连接时扫一次武器实例并缓存，平时每轮只读十几个对象的几十字节。
+- 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
+- 连上游戏就锁住左侧作品切换，避免两个面板同时往同一个进程写内存。
+- 断开连接 / 游戏退出 / 连接失败，所有开关自动复位成红色关闭。
+- 记住上次选的作品和界面语言，存在脚本同目录的 `GearsTrainer.json`。
+- 右上角可一键切换中文 / English，About 里有版本与仓库地址。
 
-No Cheat Engine-style value scanning, and no code patching. The emulator maps the
-guest's `GNames` / `GObjects` tables into the host process, so the trainer:
+### 原理 <a id="zh-how"></a>
 
-1. Finds `gow2.exe` / `gow3.exe` / `gowj.exe` and opens it (needs the same
-   privilege level as the game — usually administrator).
-2. Walks the `UObject` table and follows `UProperty` metadata
-   (`+84` offset, `+104` bool mask) to resolve the ammo fields of the
-   `GearWeapon` class hierarchy.
-3. Reads / writes those fields directly.
+不是 Cheat Engine 那种数值扫描，也不改代码段。模拟器把 guest 的 `GNames` / `GObjects`
+表映射进了游戏进程，所以工具可以像引擎自己一样去遍历对象表：
 
-Resolved layout (per build; the trainer re-resolves them at connect time):
+1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（要和游戏同级权限，通常是管理员）。
+2. 遍历 `UObject` 表，顺着 `UProperty` 的属性元数据（`+84` 偏移、`+104` bool 掩码）
+   解析出 `GearWeapon` 类谱系上的弹药字段。
+3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值，补满就是把“已用”清零、备弹推满。
 
-| | GOW2 | GOW3 | GOWJ |
+顺带解释一个常被踩的坑：HUD 上那个数字在内存里**并不存在**，它是
+`(弹匣容量 − 已用) + 备弹` 算出来的。所以按屏幕上的数字去扫描永远扫不到，
+最多扫到显卡驱动里的计数器——这也是本项目一开始放弃数值扫描的原因。
+
+2 代和审判的弹药偏移不写死，而是连接时从各自的对象属性表现场解析；
+解析不到就直接报连接失败，绝不往猜出来的地址写。
+
+### 字段与槽位 <a id="zh-offsets"></a>
+
+槽位地址来自各个 COGBox 版本的 rexglue 符号表，**换 build / 换 TU 必须重找**。
+
+| | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
-| GNames slot | `0x83158BC8` | `0x8344D918` | `0x8355A328` |
-| GObjects slot | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
-| `AmmoUsedCount` | `+0x4A4` | `+0x454` | resolved (`+0x4BC`) |
-| magazine size | `+0x4AC / +0x4B0` | `+0x458` | resolved (`+0x4C0`) |
-| `SpareAmmoCount` | `+0x4AC` | `+0x45C` | resolved (`+0x4C4`) |
-| native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
+| GNames 槽位 | `0x83158BC8` | `0x8344D918` | `0x8355A328` |
+| GObjects 槽位 | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
+| `AmmoUsedCount` | `+0x4A4` | `+0x454` | 连接时解析（实测 `+0x4BC`） |
+| 弹匣容量 | `+0x4AC / +0x4B0` | `+0x458` | 连接时解析（实测 `+0x4C0`） |
+| `SpareAmmoCount` | `+0x4AC` | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
+| 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
-GOW2 and GOWJ do not hardcode the ammo offsets: they are read from each game's
-own property table on connect. If the fields cannot be resolved the trainer
-refuses to connect instead of writing to a guessed address.
+对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
+`Children +68`、属性偏移 `+84`、bool 掩码 `+104`。
 
-The HUD number is not stored anywhere — it is `(magazine − used) + reserve`,
-which is why value-scanning for it never works.
-
-## Requirements
+### 运行要求 <a id="zh-req"></a>
 
 - Windows 10 / 11
-- Python 3.10+ (tested with 3.12)
+- Python 3.10+（实测 3.12）
 - `PyQt6`
-- The game running in the background, and the trainer started with equal or
-  higher privileges (administrator) so `OpenProcess` succeeds
+- 游戏已在运行，并且修改器以同级或更高权限启动，否则 `OpenProcess` 会失败
 
 ```
 pip install PyQt6
 ```
 
-## Run
+### 使用 <a id="zh-usage"></a>
 
 ```
 pythonw GearsTrainer.pyw
 ```
 
-or make a shortcut with `pythonw.exe` as the target and the `.pyw` path as the
-argument, working directory set to the folder that holds the script.
+也可以做个快捷方式：目标填 `pythonw.exe`，参数填 `.pyw` 的完整路径，起始位置设成脚本所在目录
+（仓库里的 `GearsTrainer.lnk` 就是这种形式，按自己的路径改）。
 
-1. Start the game, get into a level.
-2. Open the trainer, pick the game on the left, click **Connect**.
-3. Flip **Infinite ammo** / **Auto refill** (green = on, red = off).
+1. 先开游戏，进到关卡里。
+2. 打开修改器，左侧选作品，点「连接游戏」（首次扫描几秒，可以点一下取消）。
+3. 点「无限子弹」「自动补满」切换，绿色=开，红色=关；3 代和审判还有一个原生标志按钮。
 
-## Notes and limits
+### 已知限制 <a id="zh-limits"></a>
 
-- The listed slot addresses are build-specific (they come from the rexglue
-  symbol maps of the COGBox releases). A different TU / build needs new slots.
-- GOW2 has no usable native infinite-ammo bit; only the two external switches.
-- GOW3 and GOWJ offsets are verified against the retail campaign builds.
-- Closing the trainer does not undo a native flag you switched on.
+- 槽位地址是特定 build 的；换了 TU 或别的移植版本要重新找槽位。
+- 2 代没有可用的原生无限弹药位，只有两个外部开关（这是游戏本身没有这个属性，不是没找到）。
+- 审判和 2 代的弹药字段靠属性表解析，属性表结构变了会直接连不上，而不是乱写。
+- 关闭修改器不会撤销已经打开的原生标志位，需要先点一下关掉再退出。
 
-## License
+### 许可 <a id="zh-license"></a>
 
-MIT — see `LICENSE`.
+MIT，详见 [LICENSE](LICENSE)。
+
+[⬆ 回到顶部](#cogbox-gears-of-war-trainer) ｜ [切换到 English](#en)
 
 ---
 
-# 战争机器 修改器（GearsTrainer）
+<a id="en"></a>
 
-只改弹药的**单机**修改器，支持 **COGBox / rexglue** 移植版《战争机器 2》《战争机器 3》
-《战争机器：审判》。PyQt6 单文件界面，Windows 下运行。
+## English
 
-> 仅限单机 / 合作模式自用，不要在联机对局里使用。
+**Contents:** [What it is](#en-what) ｜ [Features](#en-features) ｜ [How it works](#en-how) ｜ [Offsets](#en-offsets) ｜ [Requirements](#en-req) ｜ [Usage](#en-usage) ｜ [Limits](#en-limits) ｜ [License](#en-license)
 
-## 功能
+### What it is <a id="en-what"></a>
 
-| 功能 | 战争机器 2 | 战争机器 3 | 审判 |
+A small tool for the **COGBox / rexglue** PC builds of Gears of War. Single-file
+PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — infinite ammo,
+auto refill, and the game's own "infinite spare ammo" flag where the game has one.
+
+No health, no position, no damage, no code patching. It reads the Xbox 360 guest
+memory the emulator maps into the game process. All memory work happens on a
+worker thread, so walking a couple hundred thousand objects never freezes the UI.
+
+> Single-player / co-op on your own saves only. Do not use it online.
+
+### Features <a id="en-features"></a>
+
+| Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
-| 无限子弹（冻结当前数值） | ✅ | ✅ | ✅ |
-| 自动补满（已用归零、备弹推满） | ✅ | ✅ | ✅ |
-| 游戏原生「无限备弹」标志 | —（该作没有） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+| Infinite ammo (freeze the count) | ✅ | ✅ | ✅ |
+| Auto refill (zero rounds used, top up reserve) | ✅ | ✅ | ✅ |
+| Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-- 只动弹药，绝不碰血量、坐标、伤害和代码段。
-- 内存读写全在工作线程，界面不会卡。
-- 连接时扫一次武器实例并缓存；换关卡导致对象重建会自动重扫。
-- 连上游戏就锁住作品切换，避免两块面板同时写内存。
-- 断开连接 / 游戏退出 / 连接失败，所有开关自动复位成关闭。
-- 记住上次选的游戏和界面语言，存在脚本同目录的 `GearsTrainer.json`。
+Beyond the three switches:
 
-## 原理
+- Weapon instances are scanned once on connect and cached; steady state reads a
+  few dozen bytes from a dozen objects.
+- If the game rebuilds the objects (level change, reload) it notices and rescans,
+  and says so in the log.
+- Connecting locks the game selector so two panels can never write at once.
+- Disconnect / game exit / failed connect resets every switch to off (red).
+- Remembers the last game and UI language in `GearsTrainer.json` next to the script.
+- Top-right buttons switch between Chinese and English, and open an About box with
+  the version and repo URL.
 
-不是数值扫描，也不打代码补丁。模拟器把 guest 的 `GNames` / `GObjects`
-表映射进游戏进程，所以修改器：
+### How it works <a id="en-how"></a>
 
-1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（需要和游戏同级权限，通常是管理员）。
-2. 遍历 `UObject` 表，顺着 `UProperty` 元数据（`+84` 偏移、`+104` bool 掩码）
-   解析出 `GearWeapon` 类谱系的弹药字段。
-3. 直接读写这些字段。
+No Cheat Engine-style value scan, no code patches. The emulator maps the guest's
+`GNames` / `GObjects` tables into the host process, so the tool can walk the object
+graph the same way the engine does:
 
-HUD 上那个数字在内存里并不存在，它是 `(弹匣容量 − 已用) + 备弹` 算出来的，
-所以按数字去扫永远扫不到——这也是本项目不再走数值扫描的原因。
+1. Find `gow2.exe` / `gow3.exe` / `gowj.exe` and open it (same privilege level as
+   the game — usually administrator).
+2. Walk the `UObject` table and follow `UProperty` metadata (`+84` offset,
+   `+104` bool mask) to resolve the ammo fields on the `GearWeapon` hierarchy.
+3. Read and write those fields directly: freezing keeps writing the baseline
+   "rounds used" back; refilling zeroes "used" and tops up the reserve.
 
-## 运行要求
+Worth knowing: the number on the HUD is **not stored anywhere** — it is
+`(magazine size − used) + reserve`. That is why scanning for it never works; the
+best you get is a counter inside the GPU driver. Ditching value scanning for the
+object table is what made this project work at all.
+
+For GOW2 and Judgment the ammo offsets are not hardcoded: they are resolved from
+each game's own property table at connect time. If they cannot be resolved, the
+trainer refuses to connect instead of writing to a guessed address.
+
+### Offsets <a id="en-offsets"></a>
+
+Slot addresses come from the rexglue symbol maps of each COGBox build. **A different
+build or TU needs new slots.**
+
+| | GOW2 | GOW3 | GOWJ |
+| --- | --- | --- | --- |
+| GNames slot | `0x83158BC8` | `0x8344D918` | `0x8355A328` |
+| GObjects slot | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
+| `AmmoUsedCount` | `+0x4A4` | `+0x454` | resolved (`+0x4BC` measured) |
+| magazine size | `+0x4AC / +0x4B0` | `+0x458` | resolved (`+0x4C0` measured) |
+| `SpareAmmoCount` | `+0x4AC` | `+0x45C` | resolved (`+0x4C4` measured) |
+| native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
+
+Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
+`SuperStruct +64`, `Children +68`, property offset `+84`, bool mask `+104`.
+
+### Requirements <a id="en-req"></a>
 
 - Windows 10 / 11
-- Python 3.10+（实测 3.12）
+- Python 3.10+ (tested with 3.12)
 - `PyQt6`
-- 游戏已在运行，且修改器以同级或更高权限启动，否则 `OpenProcess` 会失败
+- The game running, and the trainer started with equal or higher privileges,
+  otherwise `OpenProcess` fails
 
-## 使用
+```
+pip install PyQt6
+```
 
-1. 先开游戏，进到关卡里。
-2. 打开修改器，左侧选作品，点「连接游戏」。
-3. 点「无限子弹」「自动补满」切换（绿=开，红=关）。
+### Usage <a id="en-usage"></a>
 
-## 限制
+```
+pythonw GearsTrainer.pyw
+```
 
-- 槽位地址是特定 build 的（来自 COGBox 版本的 rexglue 符号表），换 TU / 换版本要重新找。
-- 2 代没有可用的原生无限弹药位，只有两个外部开关。
-- 审判和 2 代的弹药字段是连接时从各自属性表现场解析的，解析不到会直接报错，
-  不会往猜出来的地址写。
+Or make a shortcut: target `pythonw.exe`, argument the full path to the `.pyw`,
+working directory set to the folder that holds it (the `GearsTrainer.lnk` in this
+repo does exactly that — edit the path for your machine).
 
-## 许可
+1. Start the game, get into a level.
+2. Open the trainer, pick the game on the left, click **Connect** (the first scan
+   takes a few seconds; click the button again to cancel).
+3. Toggle **Infinite ammo** / **Auto refill**: green = on, red = off. GOW3 and
+   Judgment also have a native-flag button.
 
-MIT，详见 `LICENSE`。
+### Limits <a id="en-limits"></a>
+
+- Slot addresses are build-specific; a different TU or port needs new ones.
+- GOW2 has no usable native infinite-ammo bit — only the two external switches.
+  The game simply has no such property.
+- GOW2 and Judgment resolve ammo fields from the property table; if that table
+  changes, the trainer fails to connect instead of writing somewhere random.
+- Closing the trainer does not clear a native flag you switched on; turn it off first.
+
+### License <a id="en-license"></a>
+
+MIT — see [LICENSE](LICENSE).
+
+[⬆ Back to top](#cogbox-gears-of-war-trainer) ｜ [切换到中文](#zh)
