@@ -4,17 +4,15 @@
 Unofficial memory trainer for COGBox — ammo only. Supports Gears of War 2, Gears of War 3 and Gears of War: Judgment, for single-player testing only.
 Not affiliated with COGBox or Xbox Game Studios.
 
-**[中文](#zh)** ｜ **[English](#en)**
+**[中文](#中文)** ｜ **[English](#english)**
 
 ---
 
-<a id="zh"></a>
-
 ## 中文
 
-**目录：** [这是什么](#zh-what) ｜ [功能](#zh-features) ｜ [原理](#zh-how) ｜ [字段与槽位](#zh-offsets) ｜ [运行要求](#zh-req) ｜ [使用](#zh-usage) ｜ [已知限制](#zh-limits) ｜ [许可](#zh-license)
+**目录：** [这是什么](#这是什么) ｜ [功能](#功能) ｜ [原理](#原理) ｜ [字段与槽位](#字段与槽位) ｜ [运行要求](#运行要求) ｜ [使用](#使用) ｜ [已知限制](#已知限制) ｜ [许可](#许可)
 
-### 这是什么 <a id="zh-what"></a>
+### 这是什么
 
 给 **COGBox / rexglue** 移植版《战争机器》做的一个小工具，单文件 PyQt6 界面，在 Windows 上跑。
 它只做一件事：**改弹药**——无限子弹、自动补满，以及在游戏本身支持的作品上打开原生的“无限备弹”标志位。
@@ -24,7 +22,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 > 仅限单机 / 合作模式、在自己的存档上自娱。不要在联机对局里使用。
 
-### 功能 <a id="zh-features"></a>
+### 功能
 
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
@@ -41,7 +39,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 记住上次选的作品和界面语言，存在脚本同目录的 `GearsTrainer.json`。
 - 右上角可一键切换中文 / English，About 里有版本与仓库地址。
 
-### 原理 <a id="zh-how"></a>
+### 原理
 
 不是 Cheat Engine 那种数值扫描，也不改代码段。模拟器把 guest 的 `GNames` / `GObjects`
 表映射进了游戏进程，所以工具可以像引擎自己一样去遍历对象表：
@@ -58,7 +56,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 2 代和审判的弹药偏移不写死，而是连接时从各自的对象属性表现场解析；
 解析不到就直接报连接失败，绝不往猜出来的地址写。
 
-### 字段与槽位 <a id="zh-offsets"></a>
+### 字段与槽位
 
 槽位地址来自各个 COGBox 版本的 rexglue 符号表，**换 build / 换 TU 必须重找**。
 
@@ -74,7 +72,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
 `Children +68`、属性偏移 `+84`、bool 掩码 `+104`。
 
-### 运行要求 <a id="zh-req"></a>
+### 运行要求
 
 - Windows 10 / 11
 - Python 3.10+（实测 3.12）
@@ -85,7 +83,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 pip install PyQt6
 ```
 
-### 使用 <a id="zh-usage"></a>
+### 使用
 
 ```
 pythonw GearsTrainer.pyw
@@ -98,28 +96,26 @@ pythonw GearsTrainer.pyw
 2. 打开修改器，左侧选作品，点「连接游戏」（首次扫描几秒，可以点一下取消）。
 3. 点「无限子弹」「自动补满」切换，绿色=开，红色=关；3 代和审判还有一个原生标志按钮。
 
-### 已知限制 <a id="zh-limits"></a>
+### 已知限制
 
 - 槽位地址是特定 build 的；换了 TU 或别的移植版本要重新找槽位。
 - 2 代没有可用的原生无限弹药位，只有两个外部开关（这是游戏本身没有这个属性，不是没找到）。
 - 审判和 2 代的弹药字段靠属性表解析，属性表结构变了会直接连不上，而不是乱写。
 - 关闭修改器不会撤销已经打开的原生标志位，需要先点一下关掉再退出。
 
-### 许可 <a id="zh-license"></a>
+### 许可
 
 MIT，详见 [LICENSE](LICENSE)。
 
-[⬆ 回到顶部](#cogbox-gears-of-war-trainer) ｜ [切换到 English](#en)
+[⬆ 回到顶部](#cogbox-gears-of-war-trainer) ｜ [切换到 English](#english)
 
 ---
 
-<a id="en"></a>
-
 ## English
 
-**Contents:** [What it is](#en-what) ｜ [Features](#en-features) ｜ [How it works](#en-how) ｜ [Offsets](#en-offsets) ｜ [Requirements](#en-req) ｜ [Usage](#en-usage) ｜ [Limits](#en-limits) ｜ [License](#en-license)
+**Contents:** [What it is](#what-it-is) ｜ [Features](#features) ｜ [How it works](#how-it-works) ｜ [Offsets](#offsets) ｜ [Requirements](#requirements) ｜ [Usage](#usage) ｜ [Limits](#limits) ｜ [License](#license)
 
-### What it is <a id="en-what"></a>
+### What it is
 
 A small tool for the **COGBox / rexglue** PC builds of Gears of War. Single-file
 PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — infinite ammo,
@@ -131,7 +127,7 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 
 > Single-player / co-op on your own saves only. Do not use it online.
 
-### Features <a id="en-features"></a>
+### Features
 
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
@@ -151,7 +147,7 @@ Beyond the three switches:
 - Top-right buttons switch between Chinese and English, and open an About box with
   the version and repo URL.
 
-### How it works <a id="en-how"></a>
+### How it works
 
 No Cheat Engine-style value scan, no code patches. The emulator maps the guest's
 `GNames` / `GObjects` tables into the host process, so the tool can walk the object
@@ -173,7 +169,7 @@ For GOW2 and Judgment the ammo offsets are not hardcoded: they are resolved from
 each game's own property table at connect time. If they cannot be resolved, the
 trainer refuses to connect instead of writing to a guessed address.
 
-### Offsets <a id="en-offsets"></a>
+### Offsets
 
 Slot addresses come from the rexglue symbol maps of each COGBox build. **A different
 build or TU needs new slots.**
@@ -190,7 +186,7 @@ build or TU needs new slots.**
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
 `SuperStruct +64`, `Children +68`, property offset `+84`, bool mask `+104`.
 
-### Requirements <a id="en-req"></a>
+### Requirements
 
 - Windows 10 / 11
 - Python 3.10+ (tested with 3.12)
@@ -202,7 +198,7 @@ Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
 pip install PyQt6
 ```
 
-### Usage <a id="en-usage"></a>
+### Usage
 
 ```
 pythonw GearsTrainer.pyw
@@ -218,7 +214,7 @@ repo does exactly that — edit the path for your machine).
 3. Toggle **Infinite ammo** / **Auto refill**: green = on, red = off. GOW3 and
    Judgment also have a native-flag button.
 
-### Limits <a id="en-limits"></a>
+### Limits
 
 - Slot addresses are build-specific; a different TU or port needs new ones.
 - GOW2 has no usable native infinite-ammo bit — only the two external switches.
@@ -227,8 +223,8 @@ repo does exactly that — edit the path for your machine).
   changes, the trainer fails to connect instead of writing somewhere random.
 - Closing the trainer does not clear a native flag you switched on; turn it off first.
 
-### License <a id="en-license"></a>
+### License
 
 MIT — see [LICENSE](LICENSE).
 
-[⬆ Back to top](#cogbox-gears-of-war-trainer) ｜ [切换到中文](#zh)
+[⬆ Back to top](#cogbox-gears-of-war-trainer) ｜ [切换到中文](#中文)
