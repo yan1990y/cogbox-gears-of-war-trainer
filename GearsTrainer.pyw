@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r13'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r14'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -585,6 +585,11 @@ class Gow3Backend(BaseBackend):
             if last is not None and (last[0] != used or last[1] != spare):
                 self.held = obj
             self._last[obj] = (used, spare)
+            # 手雷的“每匣”字段不可信：审判里 CriticalAmmoCount 读出来是 3
+            # （其实是它的备弹上限），游戏内实际是「备弹 + 手上 1 颗」。
+            # 这里只为显示改一下，不参与任何写入。
+            if 'Grenade' in cname and mag > 1:
+                mag = 1
             res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare,
                         bool(flag & self.INF_SPARE_BIT), obj))
         # 失效判定已经在 _live() 里按「类是否还对得上」做掉了，这里不再靠读失败次数猜
