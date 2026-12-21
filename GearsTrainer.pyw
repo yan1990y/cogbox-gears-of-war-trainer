@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r16'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r17'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -738,12 +738,25 @@ class Gow3Backend(BaseBackend):
         v = self._read_ammo(obj)
         return None if v is None else (v[0], v[2])
 
+    # 敌人/场景武器的类名里会带这些词。不给它们补备弹：它们的弹药是 AI 自己算的，
+    # 被外部塞进一个满值后，AI 重装时的下标计算会崩（2026-12-22 01:16 那次就是
+    # 一个 Locust AR 被写成 306 之后，游戏拿着 obj+0x4AC 往 guest 0xFFFFFFFF 写）。
+    NPC_HINTS = ('Locust', 'Turret', 'Melee', 'Mortar', 'Boomer', 'Corpser', 'Ticker',
+                 'Wretch', 'Kantus', 'Theron', 'Grenadier', 'Drone', 'Brumak', 'Skorge',
+                 'RAAM', 'Lambent', 'Reaver', 'Nemacyst', 'Shrieker', 'Serapede',
+                 'Barge', 'Siege', 'Trap')
+
+    def _is_npc_weapon(self, cname):
+        low = cname.lower()
+        return any(h.lower() in low for h in self.NPC_HINTS)
+
     def refill(self):
         """补满 = 已用清零 + 备弹补到「这把枪自己的上限」。
 
         上限直接读游戏的设计字段 `WeaponMaxSpareAmmo`（float），每把枪各不相同，
         不是写死的常量。读不到设计值（老 build）时退回「同类武器见过的最大备弹」，
-        再不行就什么都不写。写入闸门：已用必须为 0（平静时刻），且只往上抬。
+        再不行就什么都不写。写入闸门：已用必须为 0（平静时刻），且只往上抬；
+        敌人/场景武器只清已用、不写备弹（见 NPC_HINTS 的说明）。
         """
         if not self._churn_gate():
             return 0
@@ -755,6 +768,8 @@ class Gow3Backend(BaseBackend):
             used, spare = pair
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
+            if self._is_npc_weapon(cname):
+                continue
             _mag_f, cap_f = self._caps(obj)
             cap = int(round(cap_f)) if cap_f and 0 < cap_f <= 5000 else 0
             if not cap:
