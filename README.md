@@ -120,8 +120,18 @@ pip install PyQt6
 pythonw GearsTrainer.pyw
 ```
 
-也可以做个快捷方式：目标填 `pythonw.exe`，参数填 `.pyw` 的完整路径，起始位置设成脚本所在目录
-（仓库里的 `GearsTrainer.lnk` 就是这种形式，按自己的路径改）。
+也可以做个快捷方式：目标填 `pythonw.exe`，参数填 `.pyw` 的完整路径，起始位置设成脚本所在目录。
+
+**目录里各文件是干什么的**（运行时生成的两项已加进 `.gitignore`）：
+
+| 文件 | 作用 |
+|---|---|
+| `GearsTrainer.pyw` | 修改器本体，双击/快捷方式启动 |
+| `GearsTrainer.ico` / `icon.png` | 程序图标（多尺寸 / 大图） |
+| `make_icon.py` | 从 `assets/` 里的 logo 重新生成图标 |
+| `GearsTrainer.json` | 运行时记住的语言和上次选的作品（自动生成） |
+| `GearsTrainer-writes.log` | 写入留痕，只在崩溃排查时看，只保留最近 5 分钟（自动生成） |
+| `docs/screenshot-*.png` | README 配图 |
 
 1. 先开游戏，进到关卡里。
 2. 打开修改器，左侧选作品，点「连接游戏」（首次扫描几秒，可以点一下取消）。
@@ -281,8 +291,18 @@ pythonw GearsTrainer.pyw
 ```
 
 Or make a shortcut: target `pythonw.exe`, argument the full path to the `.pyw`,
-working directory set to the folder that holds it (the `GearsTrainer.lnk` in this
-repo does exactly that — edit the path for your machine).
+working directory set to the folder that holds it.
+
+**What's in the folder** (the two runtime files are gitignored):
+
+| File | Purpose |
+|---|---|
+| `GearsTrainer.pyw` | the trainer itself — start it via the shortcut |
+| `GearsTrainer.ico` / `icon.png` | app icon (multi-size / large) |
+| `make_icon.py` | rebuilds the icon from the logo in `assets/` |
+| `GearsTrainer.json` | remembers language and last selected game (auto-generated) |
+| `GearsTrainer-writes.log` | write trace for crash triage, last 5 minutes only (auto-generated) |
+| `docs/screenshot-*.png` | README screenshots |
 
 1. Start the game, get into a level.
 2. Open the trainer, pick the game on the left, click **Connect** (the first scan
