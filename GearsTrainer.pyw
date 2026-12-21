@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r4'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r5'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -339,6 +339,9 @@ class Gow3Backend(BaseBackend):
         self._inst = []
         self._inst_ts = 0.0
         self._scan_try = 0.0        # 上次尝试扫描的时刻（失败也要记，防止每 150ms 重扫一遍）
+        self._objcount = 0          # 上一次看到的 UObject 总数
+        self._objcount_ts = 0.0
+        self._quiet_until = 0.0     # 对象数突变后的静默期：这期间只读不写
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -353,6 +356,28 @@ class Gow3Backend(BaseBackend):
     def _u32(self, addr):
         b = self._rd(addr, 4)
         return None if not b or len(b) < 4 else int.from_bytes(b, 'big')
+
+    def _churn_gate(self):
+        """换关卡 / 读档 / 回主菜单时，UObject 总数会一次性大幅跳变。
+
+        这种时刻武器对象正在被销毁或重建：类指针还在（所以验类挡不住），
+        数值也还像模像样，但对象其实已经半废了。往这种对象里写东西，
+        游戏往往几毫秒后才在某条清理路径上崩掉。
+        所以一发现总数跳变，就静默 2.5 秒——只读不写。返回 False 表示现在不许写。
+        """
+        now = time.time()
+        if now < self._quiet_until:
+            return False
+        if now - self._objcount_ts >= 1.0:
+            self._objcount_ts = now
+            count = self._u32(self.GOBJECTS + 4) or 0
+            prev = self._objcount
+            self._objcount = count
+            if prev and count and abs(count - prev) > 2000:
+                self._quiet_until = now + 2.5
+                log_event(f'object churn {prev} -> {count}, writes paused 2.5s')
+                return False
+        return True
 
     def _name(self, idx):
         if not idx:
@@ -565,6 +590,16 @@ class Gow3Backend(BaseBackend):
         return len(self._snap)
 
     def freeze_apply(self):
+        """只把「已用发数」按开启那一刻的值冻住，永远不写备弹。
+
+        22:26:24 那次崩溃的现场：换关卡后 78 毫秒，我们把 300 写回备弹
+        （SPARE_OFF +0x4AC），3 毫秒后游戏在 sub_8234F700 里拿着空指针往 +7 写，
+        崩溃转储里 r12 正好等于 obj+0x4AC，那片内存就是我们写进去的 0x12C。
+        备弹是「弹匣数 × 每匣容量」的派生值，被外部塞进一个旧值时，
+        游戏算下标就会越界。无限子弹只需要已用数不涨，不需要动备弹。
+        """
+        if not self._churn_gate():
+            return 0
         n = 0
         for obj, _cname in self._live():
             v = self._read_ammo(obj)
@@ -574,14 +609,14 @@ class Gow3Backend(BaseBackend):
             if obj not in self._snap:
                 self._snap[obj] = (used, spare)
                 continue
-            used0, spare0 = self._snap[obj]
+            used0 = self._snap[obj][0]
             if used != used0 and self._w32(obj, self.USED_OFF, used0, 'freeze'):
-                n += 1
-            if spare != spare0 and self._w32(obj, self.SPARE_OFF, spare0, 'freeze'):
                 n += 1
         return n
 
     def refill(self):
+        if not self._churn_gate():
+            return 0
         n = 0
         for obj, _cname in self._live():
             v = self._read_ammo(obj)
@@ -597,6 +632,8 @@ class Gow3Backend(BaseBackend):
         return n
 
     def set_native_flag(self, on):
+        if not self._churn_gate():
+            return 0
         n = 0
         for obj, _cname in self._live():
             v = self._read_ammo(obj)
@@ -736,23 +773,26 @@ class Gow2Backend(Gow3Backend):
         return len(self._snap)
 
     def freeze_apply(self):
+        """同 3 代：只冻住已用发数，不写备弹（原因见 Gow3Backend.freeze_apply）。"""
+        if not self._churn_gate():
+            return 0
         n = 0
         for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
-            used, spare, _mags = v
+            used = v[0]
             if obj not in self._snap:
-                self._snap[obj] = (used, spare)
+                self._snap[obj] = (used, v[1])
                 continue
-            used0, spare0 = self._snap[obj]
+            used0 = self._snap[obj][0]
             if used != used0 and self._w32(obj, self.USED_OFF, used0, 'freeze'):
-                n += 1
-            if spare != spare0 and self._w32(obj, self.SPARE_OFF, spare0, 'freeze'):
                 n += 1
         return n
 
     def refill(self):
+        if not self._churn_gate():
+            return 0
         n = 0
         for obj, _cname in self._live():
             v = self._read_ammo(obj)
