@@ -65,8 +65,9 @@ Not affiliated with COGBox or Xbox Game Studios.
 是手上那颗（弹匣数恒为 1）。所以“补满 4 颗”= 备弹写 3；而 `+0x4B0` 是游戏每帧
 按备弹重算出来的派生量，写它会被立刻算回去（曾经写成 4，HUD 依然显示 1）。
 
-2 代和审判的弹药偏移不写死，而是连接时从各自的对象属性表现场解析；
-解析不到就直接报连接失败，绝不往猜出来的地址写。
+审判的弹药偏移不写死，而是连接时从它自己的对象属性表现场解析；解析不到就直接报连接失败，
+绝不往猜出来的地址写。2 代刚好相反，是三作里唯一用固定偏移的（`+0x4A4` / `+0x4AC` / `+0x4B0`），
+换了 build 就得重新确认这几个数。
 
 ### 字段与槽位
 
@@ -201,9 +202,10 @@ Grenades are the exception, and the source of most of the pain: the HUD count is
 game recomputes every frame, so writing it is pointless (it was set to 4 and the HUD
 still showed 1).
 
-For GOW2 and Judgment the ammo offsets are not hardcoded: they are resolved from
-each game's own property table at connect time. If they cannot be resolved, the
-trainer refuses to connect instead of writing to a guessed address.
+Judgment's ammo offsets are not hardcoded: they are resolved from its own property
+table at connect time, and if that fails the trainer refuses to connect instead of
+writing to a guessed address. GOW2 is the opposite — it is the only title here with
+fixed offsets (`+0x4A4` / `+0x4AC` / `+0x4B0`), so a new build means re-checking them.
 
 ### Offsets
 
