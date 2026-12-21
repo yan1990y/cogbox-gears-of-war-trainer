@@ -11,6 +11,7 @@ GearsTrainer-writes.log
 # 调试产物
 *.png
 !docs/*.png
+!assets/*.png
 probe*.py
 test*.py
 
@@ -19,3 +20,4 @@ test*.py
 .idea/
 Thumbs.db
 desktop.ini
+
