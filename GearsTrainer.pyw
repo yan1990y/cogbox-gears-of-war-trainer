@@ -22,7 +22,7 @@ import time
 from collections import deque
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtGui import QFont, QFontDatabase, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r15'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r16'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -1856,9 +1856,29 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+ICON_FILES = ('GearsTrainer.ico', 'icon.png')      # 和脚本放一起，找不到就用系统默认
+
+
+def app_icon():
+    """窗口/任务栏图标：优先 .ico（多尺寸），退回 png。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ICON_FILES:
+        p = os.path.join(here, name)
+        if os.path.exists(p):
+            ic = QIcon(p)
+            if not ic.isNull():
+                return ic
+    return QIcon()
+
+
 def main():
     log_event('program started')       # 每次启动落一行，用来确认跑的是哪一版、什么时候启动的
     bootstrap_config()                 # 语言 / 上次选的作品
+    try:
+        # 让任务栏把这个进程当成独立程序，否则会显示 pythonw 的图标
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('yan1990y.GearsTrainer')
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     for fam in ('Microsoft YaHei UI', 'Microsoft YaHei', 'SimHei'):
@@ -1866,7 +1886,12 @@ def main():
             app.setFont(QFont(fam, 10))
             break
     app.setStyleSheet(STYLE)
+    ic = app_icon()
+    if not ic.isNull():
+        app.setWindowIcon(ic)
     win = MainWindow()
+    if not ic.isNull():
+        win.setWindowIcon(ic)
     win.show()
     sys.exit(app.exec())
 
