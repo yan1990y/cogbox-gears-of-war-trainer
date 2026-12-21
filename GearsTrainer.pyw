@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 f9b3775'
+BUILD = '2026-12-21 r3'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -210,6 +210,15 @@ class BaseBackend:
         self.proc = None
         self.info = {}
         self._snap = {}
+        self._reset_cache()
+
+    def _reset_cache(self):
+        """断开时把一切缓存清空。
+
+        新进程的堆布局、类指针、名字表全都不一样，旧缓存留着只会误导下一次连接
+        （尤其是类指针：新进程可能把别的对象正好放在同一个地址上）。
+        """
+        pass
 
     def alive(self):
         return bool(self.proc) and self.proc.is_alive()
@@ -330,10 +339,18 @@ class Gow3Backend(BaseBackend):
         """作废整份对象缓存。换关卡 / 换局之后，旧地址一律不再使用。"""
         self._inst = []
         self._inst_ts = 0.0
+        self._scan_try = 0.0        # 允许下一轮立刻重扫，别被重扫冷却挡住
         self.cancel = False
         self._snap = {}
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
+
+    def _reset_cache(self):
+        """断开连接用：类指针缓存和名字缓存是绑在具体进程上的，也必须一起作废。"""
+        self.invalidate()
+        self._cls_cache = {}
+        self._last = {}
+        self.held = None
 
     def _forget(self, obj):
         """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
@@ -1007,9 +1024,13 @@ class Worker(QThread):
                     if not b.alive():
                         b.disconnect()
                         self.last_reason = 'lost'
+                        log_event('game lost (process gone)')
                         self.stateChanged.emit(False, 0)
                         self.lostGame.emit()
-                        break
+                        # 这里绝对不能用 break：break 会让 Worker 线程直接退出，
+                        # 之后再点「连接游戏」只是往队列里塞命令、却再也没有线程消费，
+                        # 界面就会永远卡在「连接中…」。线程必须常驻，等下一次 do_connect。
+                        continue
                 try:
                     if b.implemented:
                         # 只有开关打开时才做周期性写回，平时一秒钟一个周期也够用
