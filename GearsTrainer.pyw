@@ -66,7 +66,7 @@ def _log_open():
     每次启动都重写文件（只留最近 5 分钟），但上一轮最后的记录先接过来，
     否则重启一次就把「刚崩之前写了什么」抹掉了——那正是最需要看的东西。
     """
-    global _log_fh, _log_head, _log_buf, _log_trim_at
+    global _log_fh, _log_head, _log_buf, _log_trim_at, LOG_PATH
     carry = []
     try:
         if os.path.exists(LOG_PATH):
@@ -78,7 +78,14 @@ def _log_open():
     _log_head = (f'===== {time.strftime("%Y-%m-%d %H:%M:%S")} '
                  f'build {BUILD} pid {os.getpid()} =====')
     _log_buf = deque((time.time(), ln) for ln in carry)
-    _log_fh = open(LOG_PATH, 'w', encoding='utf-8', buffering=1)
+    try:
+        _log_fh = open(LOG_PATH, 'w', encoding='utf-8', buffering=1)
+    except OSError:
+        # 上一个实例还开着同名文件（Windows 不允许共享写入）。
+        # 换一个带 pid 的名字接着记，总比整轮排查没有痕迹强。
+        LOG_PATH = os.path.join(os.path.dirname(LOG_PATH),
+                                f'GearsTrainer-writes-{os.getpid()}.log')
+        _log_fh = open(LOG_PATH, 'w', encoding='utf-8', buffering=1)
     _log_fh.write(_log_head + '\n')
     for ln in carry:
         _log_fh.write(ln + '\n')
