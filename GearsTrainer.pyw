@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r12'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r13'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -334,9 +334,11 @@ class Gow3Backend(BaseBackend):
     SUPER_OFF = 64
     NAME_TEXT = 8
 
-    USED_OFF = 0x454
-    MAG_OFF = 0x458
-    SPARE_OFF = 0x45C
+    USED_OFF = 0x454          # AmmoUsedCount (int)
+    MAG_OFF = 0x458           # CriticalAmmoCount (int) = 每匣容量
+    SPARE_OFF = 0x45C         # SpareAmmoCount (int) = 备弹
+    MAGSIZE_OFF = 0x3BC       # WeaponMagSize (float)：每匣容量，设计值
+    CAP_OFF = 0x3C0           # WeaponMaxSpareAmmo (float)：备弹上限，每把枪不同
     FLAG_OFF = 0x2C4
     INF_SPARE_BIT = 0x00800000
 
@@ -627,29 +629,64 @@ class Gow3Backend(BaseBackend):
                 n += 1
         return n
 
+    def _f32(self, obj, off):
+        """读一个 float 属性（UE3 里 guest 是大端，直接 unpack）。"""
+        if not off:
+            return None
+        raw = self._rd(obj + off, 4)
+        if not raw or len(raw) != 4:
+            return None
+        v = struct.unpack('>f', raw)[0]
+        if v != v or abs(v) > 1e6:
+            return None
+        return v
+
+    def _caps(self, obj):
+        """(每匣容量, 备弹上限)：直接读游戏自己的设计字段。
+
+        偏移来自属性表（UProperty 的偏移字段 +0x54）：
+          3 代   WeaponMagSize +0x3BC / WeaponMaxSpareAmmo +0x3C0（float）
+          2 代   WeaponMagSize +0x418 / WeaponMaxSpareAmmo +0x41C（float，
+                 布局不同，偏移字段在 +0x64，靠 AmmoUsedCount=+0x4A4 反推）
+        读不到就返回 (None, None)，由调用方退回「学到的最大值」。
+        """
+        return self._f32(obj, self.MAGSIZE_OFF), self._f32(obj, self.CAP_OFF)
+
+    def _pair(self, obj):
+        """(已用, 备弹)。3 代/审判的 _read_ammo 是 (used, mag, spare, flag)，
+        2 代是 (used, spare, mags)，所以单独抽一层。"""
+        v = self._read_ammo(obj)
+        return None if v is None else (v[0], v[2])
+
     def refill(self):
+        """补满 = 已用清零 + 备弹补到「这把枪自己的上限」。
+
+        上限直接读游戏的设计字段 `WeaponMaxSpareAmmo`（float），每把枪各不相同，
+        不是写死的常量。读不到设计值（老 build）时退回「同类武器见过的最大备弹」，
+        再不行就什么都不写。写入闸门：已用必须为 0（平静时刻），且只往上抬。
+        """
         if not self._churn_gate():
             return 0
         n = 0
         for obj, cname in self._live():
-            v = self._read_ammo(obj)
-            if v is None:
+            pair = self._pair(obj)
+            if pair is None:
                 continue
-            used, mag, spare, _flag = v
-            if mag <= 0 and spare <= 1:
-                continue
+            used, spare = pair
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
-            # 学到上限：平静时刻（弹匣满）读到的备弹就是这把枪满弹时的数值，
-            # 之后备弹掉下去（换弹消耗）就直接补回这个上限，而不是只补一个弹匣。
-            if not used and spare > self._cap.get(cname, 0):
+            _mag_f, cap_f = self._caps(obj)
+            cap = int(round(cap_f)) if cap_f and 0 < cap_f <= 5000 else 0
+            if not cap:
+                cap = self._cap.get(cname, 0)        # 兜底：见过的最大值
+            if not used and spare > cap and cap > 0:
+                self._cap[cname] = spare             # 实际比设计值还高（改过的档），以实际为准
+                cap = spare
+            elif not used and spare > self._cap.get(cname, 0):
                 self._cap[cname] = spare
-            top = self._cap.get(cname, 0)
-            if not used and 32 < top <= 5000:
-                if spare < top and self._w32(obj, self.SPARE_OFF, top, 'refill'):
+            if not used and 0 < cap <= 5000 and spare < cap:
+                if self._w32(obj, self.SPARE_OFF, cap, 'refill'):
                     n += 1
-            elif spare < mag and self._w32(obj, self.SPARE_OFF, mag, 'refill'):
-                n += 1
         return n
 
     def set_native_flag(self, on):
@@ -671,9 +708,11 @@ class Gow3Backend(BaseBackend):
             return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
                       'GearWeapon class not found — still loading, or a different build')
         return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
-                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x454/+0x458/+0x45C',
+                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x454/+0x458/+0x45C，'
+                  f'每匣 +0x3BC、上限 +0x3C0（运行时读取）',
                   f'GObjects {self.info.get("objects", 0):,} objects · '
-                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x454/+0x458/+0x45C')
+                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x454/+0x458/+0x45C · '
+                  f'mag +0x3BC, cap +0x3C0 (read at runtime)')
 
 
 class Gow2Backend(Gow3Backend):
@@ -772,25 +811,9 @@ class Gow2Backend(Gow3Backend):
             return None         # 数值离谱 = 这块内存已经不属于武器了，别读、更别写
         return used, spare, mags
 
-    def _f32(self, obj, off):
-        """读一个 float 属性（UE3 里 guest 是大端，直接 unpack）。"""
-        raw = self._rd(obj + off, 4)
-        if not raw or len(raw) != 4:
-            return None
-        v = struct.unpack('>f', raw)[0]
-        if v != v or abs(v) > 1e6:
-            return None
-        return v
-
-    def _caps(self, obj):
-        """(每匣容量, 备弹上限)：直接读游戏自己的设计字段。
-
-        +0x418 = WeaponMagSize(float)、+0x41C = WeaponMaxSpareAmmo(float)，
-        偏移是用已知的 AmmoUsedCount=+0x4A4 当锚点在属性表里反推出来的
-        （2 代 UProperty 的偏移字段在 +0x64，不是 3 代的 +0x54）。
-        读不到就返回 (None, None)，由调用方退回「学到的最大值」。
-        """
-        return self._f32(obj, self.MAGSIZE_OFF), self._f32(obj, self.CAP_OFF)
+    def _pair(self, obj):
+        v = self._read_ammo(obj)          # 2 代是 (used, spare, mags)
+        return None if v is None else (v[0], v[1])
 
     def rows(self):
         res = []
@@ -848,42 +871,6 @@ class Gow2Backend(Gow3Backend):
                 n += 1
         return n
 
-    def refill(self):
-        """补满 = 已用清零 + 备弹补到「这把枪自己的上限」。
-
-        上限不是猜的，也不是写死的常量：直接读游戏设计字段
-        `+0x41C WeaponMaxSpareAmmo`（float），每把枪各不相同
-        （实测 Lancer 500、手枪 120、霰弹 31、狙击 23、手雷 3）。
-        手雷也是同一套：它的上限就是 3，HUD 显示 3+1=4 颗。
-        读不到设计值（老版本/字段变了）时，退回「同类武器见过的最大备弹」，
-        再不行就什么都不写。
-
-        写入闸门：已用必须为 0（平静时刻，不和开火/换弹抢），且只往上抬。
-        """
-        if not self._churn_gate():
-            return 0
-        n = 0
-        for obj, cname in self._live():
-            v = self._read_ammo(obj)
-            if v is None:
-                continue
-            used, spare, mags = v
-            if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
-                n += 1
-            _mag_f, cap_f = self._caps(obj)
-            cap = int(round(cap_f)) if cap_f and cap_f > 0 else 0
-            if not 0 < cap <= 100000:
-                cap = self._cap.get(cname, 0)        # 兜底：见过的最大值
-            if not used and spare > cap and cap > 0:
-                self._cap[cname] = spare             # 实际比设计值还高（改过的档），以实际为准
-                cap = spare
-            elif not used and spare > self._cap.get(cname, 0):
-                self._cap[cname] = spare
-            if not used and 0 < cap <= 100000 and spare < cap:
-                if self._w32(obj, self.SPARE_OFF, cap, 'refill'):
-                    n += 1
-        return n
-
     def set_native_flag(self, on):
         return 0
 
@@ -928,10 +915,16 @@ class GowjBackend(Gow3Backend):
     OUTER_OFF = 40
     PROP_OFF = 84
     MASK_OFF = 104
-    PROP_CLS = ('IntProperty', 'ByteProperty', 'UInt32Property', 'BoolProperty')
+    PROP_CLS = ('IntProperty', 'ByteProperty', 'UInt32Property', 'BoolProperty',
+                'FloatProperty')
     NUM_FIELDS = ('AmmoUsedCount', 'SpareAmmoCount', 'MagazineSize', 'CriticalAmmoCount',
                   'RemainingMags', 'Mags')
+    FLOAT_FIELDS = ('WeaponMaxSpareAmmo', 'WeaponMagSize')
     BOOL_FIELDS = ('bInfiniteSpareAmmo', 'bInfiniteAmmo')
+
+    # 审判的偏移全靠运行时解析，所以这两个默认为 None（别拿 3 代的 0x3BC 去读）
+    MAGSIZE_OFF = None
+    CAP_OFF = None
 
     def __init__(self):
         super().__init__()
@@ -996,7 +989,8 @@ class GowjBackend(Gow3Backend):
             if cn not in self.PROP_CLS:
                 continue
             nm = self._name(nidx)
-            if nm not in self.NUM_FIELDS and nm not in self.BOOL_FIELDS:
+            if nm not in self.NUM_FIELDS and nm not in self.BOOL_FIELDS \
+                    and nm not in self.FLOAT_FIELDS:
                 continue
             outer = self._u32(obj + self.OUTER_OFF)
             if not outer or outer not in hier:
@@ -1020,6 +1014,11 @@ class GowjBackend(Gow3Backend):
         self.mag_off = cap[0] if cap else None
         mags = found.get('RemainingMags') or found.get('Mags')
         self.mags_off = mags[0] if mags else None
+        # 设计上限（float）：有就用它当补满目标，没有就退回「学到的最大值」
+        capf = found.get('WeaponMaxSpareAmmo')
+        magf = found.get('WeaponMagSize')
+        self.CAP_OFF = capf[0] if capf else None
+        self.MAGSIZE_OFF = magf[0] if magf else None
         flag = found.get('bInfiniteSpareAmmo') or found.get('bInfiniteAmmo')
         self.flag_off = flag[0] if flag else None
         self.flag_mask = flag[1] if flag else 0
@@ -1036,6 +1035,9 @@ class GowjBackend(Gow3Backend):
         if self.flag_off:
             zh += f'、原生位 +0x{self.flag_off:X} 掩码 0x{self.flag_mask:08X}'
             en += f', native flag +0x{self.flag_off:X} mask 0x{self.flag_mask:08X}'
+        if self.CAP_OFF:
+            zh += f'、备弹上限 +0x{self.CAP_OFF:X}（设计值）'
+            en += f', reserve cap +0x{self.CAP_OFF:X} (design value)'
         self._note_zh, self._note_en = zh, en
         return True
 

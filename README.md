@@ -34,9 +34,11 @@ Not affiliated with COGBox or Xbox Game Studios.
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
 「补满」不是补一个弹匣，而是补到**这把枪自己的设计上限**：直接读 `GearWeapon` 上的
-`WeaponMaxSpareAmmo`（`+0x41C`，float）和 `WeaponMagSize`（`+0x418`，float），
-每把枪都不一样——实测 Lancer 500、手枪 120、霰弹 31、狙击 23、手雷 3（HUD 显示 3+1=4 颗）。
-读不到该字段时，退回“连接后见过的最大备弹”，再不行就不写。
+`WeaponMaxSpareAmmo`（float）和 `WeaponMagSize`（float），每把枪都不一样。实测：
+
+- 3 代：Lancer 360（每匣 60）、手枪 72（12）、霰弹 31（8）、狙击 23（1）、手雷 3
+- 2 代：Lancer 500（50）、手枪 120（12）、霰弹 31（8）、狙击 23（1）、手雷 3（HUD 3+1=4 颗）
+- 审判：该字段存在时同样直接读，不存在就退回“连接后见过的最大备弹”，再不行就不写。
 
 除了三个作弊开关，界面本身还有这些行为：
 
@@ -57,7 +59,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（和游戏同级权限即可，普通启动一般不拦）。
 2. 遍历 `UObject` 表，顺着 `UProperty` 的属性元数据（`+84` 偏移、`+104` bool 掩码）
    解析出 `GearWeapon` 类谱系上的弹药字段。
-3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值；补满就是把“已用”清零、备弹补回记住的满弹值。
+3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值；补满就是把“已用”清零、
+   备弹补到这把枪的 `WeaponMaxSpareAmmo` 设计值（每把枪不同）。
 
 顺带解释一个常被踩的坑：HUD 上那个数字在内存里**并不存在**，它是
 `(弹匣容量 − 已用) + 备弹` 算出来的。所以按屏幕上的数字去扫描永远扫不到，
@@ -85,8 +88,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 | GObjects 槽位 | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | 连接时解析（实测 `+0x4BC`） |
 | `SpareAmmoCount` | `+0x4AC`（手雷 = 库存 − 1） | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
-| `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x458`（int） | 连接时解析（实测 `+0x4C0`） |
-| `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | — | — |
+| `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x3BC` | 连接时解析（实测 `+0x4C0`） |
+| `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | `+0x3C0` | 连接时解析（有则用） |
 | `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
@@ -166,11 +169,14 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
 "Refill" does not mean one magazine — it fills to **the weapon's own design cap**,
-read straight from `WeaponMaxSpareAmmo` (`+0x41C`, float) and `WeaponMagSize`
-(`+0x418`, float) on the `GearWeapon`. Every weapon differs: measured values are
-Lancer 500, pistol 120, shotgun 31, sniper 23, grenade 3 (HUD shows 3+1 = 4).
-If the field cannot be read, the trainer falls back to "largest reserve seen since
-connecting", and writes nothing at all if even that is unknown.
+read straight from `WeaponMaxSpareAmmo` (float) and `WeaponMagSize` (float).
+Measured:
+
+- GOW3: Lancer 360 (60/mag), pistol 72 (12), shotgun 31 (8), sniper 23 (1), grenade 3
+- GOW2: Lancer 500 (50), pistol 120 (12), shotgun 31 (8), sniper 23 (1), grenade 3
+  (HUD shows 3+1 = 4)
+- Judgment: read the same way when the field exists; otherwise it falls back to the
+  largest reserve seen since connecting, and writes nothing if even that is unknown.
 
 Beyond the three switches:
 
@@ -198,7 +204,8 @@ graph the same way the engine does:
 2. Walk the `UObject` table and follow `UProperty` metadata (`+84` offset,
    `+104` bool mask) to resolve the ammo fields on the `GearWeapon` hierarchy.
 3. Read and write those fields directly: freezing keeps writing the baseline
-   "rounds used" back; refilling zeroes "used" and restores the learned full reserve.
+   "rounds used" back; refilling zeroes "used" and tops the reserve to the weapon's
+   own `WeaponMaxSpareAmmo` design value (each weapon differs).
 
 Worth knowing: the number on the HUD is **not stored anywhere** — it is
 `(magazine size − used) + reserve`. That is why scanning for it never works; the
@@ -233,8 +240,8 @@ build or TU needs new slots.**
 | GObjects slot | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | resolved (`+0x4BC` measured) |
 | `SpareAmmoCount` | `+0x4AC` (grenades: stock − 1) | `+0x45C` | resolved (`+0x4C4` measured) |
-| `WeaponMagSize` (per-mag cap, float) | `+0x418` | `+0x458` (int) | resolved (`+0x4C0` measured) |
-| `WeaponMaxSpareAmmo` (reserve cap, float) | `+0x41C` | — | — |
+| `WeaponMagSize` (per-mag cap, float) | `+0x418` | `+0x3BC` | resolved (`+0x4C0` measured) |
+| `WeaponMaxSpareAmmo` (reserve cap, float) | `+0x41C` | `+0x3C0` | resolved (used if present) |
 | `InitialMagazines` (constant, read-only) | `+0x4B0` | — | resolved |
 | native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
