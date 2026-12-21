@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r18'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r19'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -374,6 +374,7 @@ class Gow3Backend(BaseBackend):
         self._own = {}              # 武器对象 -> 是不是玩家的（每把只判一次）
         self._pc_cache = {}         # Pawn -> 是不是玩家操控
         self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
+        self.pawn_cls = None        # Pawn 类指针（校验归属用）
         self._owner_told = False    # 归属不明只记一次日志，别刷屏
         self._usable_logged = False  # 每次连接只在日志里报一次「接管了几把玩家武器」
         self._meta = None           # 连接时那一次对象表遍历的结果（属性表 + 类名表）
@@ -547,6 +548,7 @@ class Gow3Backend(BaseBackend):
                 if depth > cdepth:
                     ctrl, cdepth = off, depth
         self.inst_off, self.ctrl_off = inst, ctrl
+        self.pawn_cls = pawn_cls          # 校验归属时用：持有者得真是 Pawn 的子类
         self.owner_ok = bool(inst and ctrl)
         if self.owner_ok:
             log_event(f'owner: Instigator +0x{inst:X}, Controller +0x{ctrl:X} '
@@ -577,19 +579,28 @@ class Gow3Backend(BaseBackend):
         return v
 
     def _owner_sanity(self, pawn):
-        """第一次拿到持有者 Pawn 时验一下：它得真是个 Pawn 类对象。
+        """第一次拿到持有者 Pawn 时验一下：它得真是 Pawn 的子类。
 
         2 代的 UProperty 布局和 3 代不同（偏移字段 +0x64 对 +0x54），万一读到的是
         别的字段，Instigator 就会变成垃圾指针。这里一旦发现不对，立刻关掉归属过滤、
         退回「按类名排除敌人」的老行为——宁可少补，不能拿错偏移去判归属。
+        判据走类谱系（super 链能不能走到 Pawn），不看类名：炮塔、载具这些持有者
+        的类名里根本没有 "Pawn" 字样，靠名字会误判。
         """
         if self._owner_checked:
             return True
         self._owner_checked = True
-        cls = self._u32(pawn + self.CLS_OFF) if pawn else 0
-        cn = self._name(self._u32(cls + self.NAME_OFF) or 0) if cls else ''
-        if 'pawn' in cn.lower():
+        if not self.pawn_cls:             # 没找到 Pawn 类，无从校验，按可信处理
             return True
+        cls = self._u32(pawn + self.CLS_OFF) if pawn else 0
+        c = cls
+        for _ in range(16):
+            if not c:
+                break
+            if c == self.pawn_cls:
+                return True
+            c = self._u32(c + self.SUPER_OFF)
+        cn = self._name(self._u32(cls + self.NAME_OFF) or 0) if cls else ''
         self.owner_ok = False
         self._own.clear()              # 之前按错偏移判过的结论一并作废
         self._pc_cache.clear()
@@ -618,13 +629,20 @@ class Gow3Backend(BaseBackend):
         return v
 
     def _usable(self):
-        """真正要动的那几把：玩家的武器，且类名不像敌人/场景道具。"""
+        """真正要动的那几把。
+
+        归属能解析时**只认归属**：玩家手上的枪一律照补，不管它叫什么名字
+        （迫击炮、榴弹枪这些玩家也能捡到的重武器，类名里带 Mortar/Boomer 之类的词，
+        以前会被类名黑名单误伤，所以归属一可靠就不再拿类名当判据）。
+        归属解析失败时才退回「按类名排除敌人」的老办法。
+        """
         out = []
         live = self._live()
         for obj, cname in live:
-            if not self._player_weapon(obj):
-                continue
-            if self._is_npc_weapon(cname):
+            if self.owner_ok:
+                if not self._player_weapon(obj):
+                    continue
+            elif self._is_npc_weapon(cname):
                 continue
             out.append((obj, cname))
         if not self._usable_logged and live:
@@ -660,6 +678,7 @@ class Gow3Backend(BaseBackend):
         self._usable_logged = False
         self._meta = None
         self.inst_off = self.ctrl_off = None
+        self.pawn_cls = None
         self.owner_ok = False
 
     def _forget(self, obj):
