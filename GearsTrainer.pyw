@@ -236,6 +236,7 @@ class Gow3Backend(BaseBackend):
         self.held = None
         self._inst = []
         self._inst_ts = 0.0
+        self._scan_try = 0.0        # 上次尝试扫描的时刻（失败也要记，防止每 150ms 重扫一遍）
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -287,9 +288,55 @@ class Gow3Backend(BaseBackend):
         return 0 < count < 800000
 
     def invalidate(self):
+        """作废整份对象缓存。换关卡 / 换局之后，旧地址一律不再使用。"""
         self._inst = []
         self._inst_ts = 0.0
         self.cancel = False
+        self._snap = {}
+        if hasattr(self, '_spare_max'):
+            self._spare_max = {}
+
+    def _forget(self, obj):
+        """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
+        self._inst = [it for it in self._inst if it[0] != obj]
+        self._snap.pop(obj, None)
+        self._last.pop(obj, None)
+        if hasattr(self, '_spare_max'):
+            self._spare_max.pop(obj, None)
+
+    def _verify(self, obj, cls):
+        """写入前的闸门：这个地址现在还是不是当初那个类的对象。
+
+        换关卡后旧 GearWeapon 被销毁，堆块会被下一个 UObject 复用 —— 地址照样可读可写，
+        但 +CLS_OFF 已经是别的类了。拿弹药的偏移往上面写，就是往别人的字段里写垃圾
+        （实测能把一个指针写成 7，游戏解引用后去写 guest 0x7，当场访问冲突）。
+        """
+        if not self.proc:
+            return False
+        cur = self._u32(obj + self.CLS_OFF)
+        return cur is not None and cur == cls
+
+    def _live(self):
+        """返回当前仍确认属于武器类的实例，顺手把失效的从缓存里剔掉。
+
+        有了这个，就不再需要另设一套「读失败的次数超过阈值才判定失效」的轮询启发式：
+        每次要用之前都验一次类，验不过就是失效，确定性的。
+        逐个剔除：扔一把枪只丢一条。整批失效（换关卡）：作废缓存，下一轮自动重扫。
+        """
+        inst = self._instances()
+        if not inst:
+            return []
+        good, bad = [], []
+        for obj, cname, cls in inst:
+            (good if self._verify(obj, cls) else bad).append((obj, cname))
+        if bad:
+            for obj, _cname in bad:
+                self._forget(obj)
+            if len(bad) >= 3 and len(bad) * 2 >= len(inst):
+                self.invalidate()
+                self._auto_rescan = True
+                return []
+        return good
 
     def _obj_table(self):
         """一次性把 GObjects 的指针数组整块读进来（20 万 × 4 字节 ≈ 800KB，1 次系统调用）。"""
@@ -310,6 +357,10 @@ class Gow3Backend(BaseBackend):
         """
         if self._inst and not force:
             return self._inst
+        now = time.time()
+        if not force and now - self._scan_try < 4.0:
+            return self._inst          # 刚扫过还没结果（比如关卡还在加载），先别再来一遍
+        self._scan_try = now
         ptrs, _count = self._obj_table()
         if not ptrs:
             return self._inst
@@ -345,7 +396,7 @@ class Gow3Backend(BaseBackend):
             name_idx = int.from_bytes(head[0:4], 'big')
             if self._name(name_idx).startswith('Default__'):
                 continue
-            out.append((obj, cname))
+            out.append((obj, cname, cls))
         if out:
             self._inst = out
             self._inst_ts = time.time()
@@ -356,19 +407,18 @@ class Gow3Backend(BaseBackend):
         flg = self._rd(obj + self.FLAG_OFF, 4)
         if not raw or len(raw) != 12 or not flg or len(flg) != 4:
             return None
-        return (int.from_bytes(raw[0:4], 'big'),
-                int.from_bytes(raw[4:8], 'big'),
-                int.from_bytes(raw[8:12], 'big'),
-                int.from_bytes(flg, 'big'))
+        used = int.from_bytes(raw[0:4], 'big')
+        mag = int.from_bytes(raw[4:8], 'big')
+        spare = int.from_bytes(raw[8:12], 'big')
+        if used > 1000000 or mag > 1000000 or spare > 1000000:
+            return None         # 数值离谱 = 这块内存已经不属于武器了，别读、更别写
+        return used, mag, spare, int.from_bytes(flg, 'big')
 
     def rows(self):
         res = []
-        inst = self._instances()
-        fails = 0
-        for obj, cname in inst:
+        for obj, cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
-                fails += 1
                 continue
             used, mag, spare, flag = v
             last = self._last.get(obj)
@@ -378,10 +428,7 @@ class Gow3Backend(BaseBackend):
             self._last[obj] = (used, spare)
             res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare,
                         bool(flag & self.INF_SPARE_BIT), obj))
-        # 换关卡/重开后旧对象被销毁：多数读不到就作废缓存，下一轮自动重扫
-        if inst and fails and (fails == len(inst) or (fails >= 4 and fails * 2 >= len(inst))):
-            self.invalidate()
-            self._auto_rescan = True
+        # 失效判定已经在 _live() 里按「类是否还对得上」做掉了，这里不再靠读失败次数猜
         # 还没识别出手上这把时，先把弹药最多的实弹武器当默认显示
         if res and self.held not in {r[7] for r in res}:
             real = [r for r in res if r[3] > 0]
@@ -391,7 +438,7 @@ class Gow3Backend(BaseBackend):
 
     def freeze_snapshot(self):
         self._snap = {}
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -400,7 +447,7 @@ class Gow3Backend(BaseBackend):
 
     def freeze_apply(self):
         n = 0
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -419,7 +466,7 @@ class Gow3Backend(BaseBackend):
 
     def refill(self):
         n = 0
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -435,7 +482,7 @@ class Gow3Backend(BaseBackend):
 
     def set_native_flag(self, on):
         n = 0
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -490,6 +537,10 @@ class Gow2Backend(Gow3Backend):
         """按「类是 GearWeap* 的 UClass」判定实例，比顺着 super 链走更稳。"""
         if self._inst and not force:
             return self._inst
+        now = time.time()
+        if not force and now - self._scan_try < 4.0:
+            return self._inst          # 刚扫过还没结果，先别每 150ms 又扫一遍
+        self._scan_try = now
         ptrs, _count = self._obj_table()
         if not ptrs:
             return self._inst
@@ -521,7 +572,7 @@ class Gow2Backend(Gow3Backend):
                 continue
             if self._name(int.from_bytes(head[0:4], 'big')).startswith('Default__'):
                 continue
-            out.append((obj, cname))
+            out.append((obj, cname, cls))
         if out:
             self._inst = out
             self._inst_ts = time.time()
@@ -534,21 +585,17 @@ class Gow2Backend(Gow3Backend):
         used = int.from_bytes(raw[0:4], 'big')
         spare = int.from_bytes(raw[8:12], 'big')
         mags = int.from_bytes(raw[12:16], 'big')
+        if used > 100000 or spare > 100000 or mags > 1000:
+            return None         # 数值离谱 = 这块内存已经不属于武器了，别读、更别写
         return used, spare, mags
 
     def rows(self):
         res = []
-        inst = self._instances()
-        fails = 0
-        for obj, cname in inst:
+        for obj, cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
-                fails += 1
                 continue
             used, spare, mags = v
-            if used > 100000 or spare > 100000 or mags > 1000:
-                fails += 1
-                continue
             mag = (spare // mags) if mags else 0
             if mag and used > mag:
                 mag = used
@@ -558,9 +605,7 @@ class Gow2Backend(Gow3Backend):
             self._last[obj] = (used, spare)
             self._spare_max[obj] = max(self._spare_max.get(obj, 0), spare)
             res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare, False, obj))
-        if inst and fails and (fails == len(inst) or (fails >= 4 and fails * 2 >= len(inst))):
-            self.invalidate()
-            self._auto_rescan = True
+        # 失效判定已经并入 _live()（看类指针还对不对得上），不再靠读失败次数猜
         if res and self.held not in {r[7] for r in res}:
             real = [r for r in res if r[5] > 0]
             self.held = max(real or res, key=lambda r: r[4] + r[5])[7]
@@ -569,7 +614,7 @@ class Gow2Backend(Gow3Backend):
 
     def freeze_snapshot(self):
         self._snap = {}
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is not None:
                 self._snap[obj] = (v[0], v[1])
@@ -577,7 +622,7 @@ class Gow2Backend(Gow3Backend):
 
     def freeze_apply(self):
         n = 0
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -596,7 +641,7 @@ class Gow2Backend(Gow3Backend):
 
     def refill(self):
         n = 0
-        for obj, _cname in self._instances():
+        for obj, _cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
