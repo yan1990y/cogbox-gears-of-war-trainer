@@ -1,7 +1,7 @@
 # cogbox-gears-of-war-trainer
 
-非官方 COGBox 内存修改器，只改弹药：支持《战争机器 2》《战争机器 3》《战争机器：审判》，仅用于单机自测。
-Unofficial memory trainer for COGBox — ammo only. Supports Gears of War 2, Gears of War 3 and Gears of War: Judgment, for single-player testing only.
+非官方 COGBox 内存修改器，只改弹药：支持《战争机器 2》《战争机器 3》《战争机器：审判》，**仅支持单机，不支持合作模式**。
+Unofficial memory trainer for COGBox — ammo only. Supports Gears of War 2, Gears of War 3 and Gears of War: Judgment. **Single-player only — co-op is not supported.**
 Not affiliated with COGBox or Xbox Game Studios.
 
 **[中文](#中文)** ｜ **[English](#english)**
@@ -15,31 +15,37 @@ Not affiliated with COGBox or Xbox Game Studios.
 ### 这是什么
 
 给 **COGBox / rexglue** 移植版《战争机器》做的一个小工具，单文件 PyQt6 界面，在 Windows 上跑。
-它只做一件事：**改弹药**——无限子弹、自动补满，以及在游戏本身支持的作品上打开原生的“无限备弹”标志位。
+它只做一件事：**改弹药**——无限子弹、自动补满（枪械补到满弹上限、手雷补到 4 颗），以及在游戏本身支持的作品上打开原生的“无限备弹”标志位。
 
 不碰血量、坐标、伤害，也不打代码补丁；读的是模拟器映射进游戏进程的 Xbox 360 guest 内存。
 所有内存读写都在后台线程里做，界面不会因为扫描二十万个对象而卡住。
 
-> 仅限单机 / 合作模式、在自己的存档上自娱。不要在联机对局里使用。
+> 仅支持单机模式，不支持合作模式，也不要在联机对局里使用。
 
-![GearsTrainer 界面：左侧三作列表，中间三个作弊开关（红=关，开时变绿），右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
+![GearsTrainer 界面：左侧三作列表，中间作弊开关（红=关，开时变绿），右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
 
 ### 功能
 
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
 | 无限子弹（冻结开启这一刻的数值） | ✅ | ✅ | ✅ |
-| 自动补满（已用归零、备弹推满） | ✅ | ✅ | ✅ |
+| 自动补满：枪械补到满弹上限 | ✅ | ✅ | ✅ |
+| 自动补满：手雷补到 4 颗 | ✅ | ✅ | ✅ |
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+
+「补满」不是补一个弹匣，而是补到**连接后见过的最满状态**：枪械的备弹上限是按类记下来的
+（比如 Lancer 记成 500），换弹把备弹打下去后一秒内补回 500；手雷则固定补到 4 颗。
 
 除了三个作弊开关，界面本身还有这些行为：
 
 - 连接时扫一次武器实例并缓存，平时每轮只读十几个对象的几十字节。
+- 每轮写前先验类指针（地址被别的对象复用了就跳过这一条），并在对象总数突变（换关卡／读档）时静默 2.5 秒不写。
 - 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
 - 连上游戏就锁住左侧作品切换，避免两个面板同时往同一个进程写内存。
 - 断开连接 / 游戏退出 / 连接失败，所有开关自动复位成红色关闭。
 - 记住上次选的作品和界面语言，存在脚本同目录的 `GearsTrainer.json`。
 - 右上角可一键切换中文 / English，About 里有版本与仓库地址。
+- 旁边留一份 `GearsTrainer-writes.log` 写入留痕，只保留最近 5 分钟，崩溃时能和“上一秒写了什么”对齐。
 
 ### 原理
 
@@ -49,11 +55,15 @@ Not affiliated with COGBox or Xbox Game Studios.
 1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（和游戏同级权限即可，普通启动一般不拦）。
 2. 遍历 `UObject` 表，顺着 `UProperty` 的属性元数据（`+84` 偏移、`+104` bool 掩码）
    解析出 `GearWeapon` 类谱系上的弹药字段。
-3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值，补满就是把“已用”清零、备弹推满。
+3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值；补满就是把“已用”清零、备弹补回记住的满弹值。
 
 顺带解释一个常被踩的坑：HUD 上那个数字在内存里**并不存在**，它是
 `(弹匣容量 − 已用) + 备弹` 算出来的。所以按屏幕上的数字去扫描永远扫不到，
 最多扫到显卡驱动里的计数器——这也是本项目一开始放弃数值扫描的原因。
+
+手雷是这套规则的例外，也是踩坑最多的一处：它的 HUD 颗数 = **备弹 + 1**，那个“+1”
+是手上那颗（弹匣数恒为 1）。所以“补满 4 颗”= 备弹写 3；而 `+0x4B0` 是游戏每帧
+按备弹重算出来的派生量，写它会被立刻算回去（曾经写成 4，HUD 依然显示 1）。
 
 2 代和审判的弹药偏移不写死，而是连接时从各自的对象属性表现场解析；
 解析不到就直接报连接失败，绝不往猜出来的地址写。
@@ -67,8 +77,9 @@ Not affiliated with COGBox or Xbox Game Studios.
 | GNames 槽位 | `0x83158BC8` | `0x8344D918` | `0x8355A328` |
 | GObjects 槽位 | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | 连接时解析（实测 `+0x4BC`） |
-| 弹匣容量 | `+0x4AC / +0x4B0` | `+0x458` | 连接时解析（实测 `+0x4C0`） |
-| `SpareAmmoCount` | `+0x4AC` | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
+| `SpareAmmoCount` | `+0x4AC`（手雷 = 库存 − 1） | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
+| 每匣容量 | 由 `+0x4AC / +0x4B0` 反推 | `+0x458` | 连接时解析（实测 `+0x4C0`） |
+| 弹匣数（每帧重算，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
@@ -101,8 +112,12 @@ pythonw GearsTrainer.pyw
 
 ### 已知限制
 
+- **仅支持单机，不支持合作模式**。
 - 槽位地址是特定 build 的；换了 TU 或别的移植版本要重新找槽位。
 - 2 代没有可用的原生无限弹药位，只有两个外部开关（这是游戏本身没有这个属性，不是没找到）。
+- 枪械的「满弹上限」是连接后按类学出来的：如果连上时这把枪就是残弹，只会补到这一档，
+  等它在游戏里恢复到满弹一次之后，上限才会被记住。
+- 手雷固定补到 4 颗（2 代实战验证；备弹写 3 + 手上 1 颗 = HUD 4）。
 - 审判和 2 代的弹药字段靠属性表解析，属性表结构变了会直接连不上，而不是乱写。
 - 关闭修改器不会撤销已经打开的原生标志位，需要先点一下关掉再退出。
 
@@ -122,35 +137,45 @@ MIT，详见 [LICENSE](LICENSE)。
 
 A small tool for the **COGBox / rexglue** PC builds of Gears of War. Single-file
 PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — infinite ammo,
-auto refill, and the game's own "infinite spare ammo" flag where the game has one.
+auto refill (guns back to their full reserve, grenades back to 4), and the game's
+own "infinite spare ammo" flag where the game has one.
 
 No health, no position, no damage, no code patching. It reads the Xbox 360 guest
 memory the emulator maps into the game process. All memory work happens on a
 worker thread, so walking a couple hundred thousand objects never freezes the UI.
 
-> Single-player / co-op on your own saves only. Do not use it online.
+> **Single-player only — co-op is not supported.** Do not use it online.
 
-![GearsTrainer UI: game list on the left, three cheat switches in the middle (red = off, green = on), connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
+![GearsTrainer UI: game list on the left, cheat switches in the middle (red = off, green = on), connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
 
 ### Features
 
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
 | Infinite ammo (freeze the count) | ✅ | ✅ | ✅ |
-| Auto refill (zero rounds used, top up reserve) | ✅ | ✅ | ✅ |
+| Auto refill: guns up to their full reserve | ✅ | ✅ | ✅ |
+| Auto refill: grenades back to 4 | ✅ | ✅ | ✅ |
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+
+"Refill" does not mean one magazine — it fills to **the fullest state seen since
+connecting**. Each weapon class remembers its reserve cap (a Lancer is learned as
+500), so after a reload drops the reserve it climbs back to 500 within a second.
+Grenades are always filled to 4.
 
 Beyond the three switches:
 
 - Weapon instances are scanned once on connect and cached; steady state reads a
   few dozen bytes from a dozen objects.
-- If the game rebuilds the objects (level change, reload) it notices and rescans,
-  and says so in the log.
+- Every write is gated by a class-pointer check (a reused address is skipped) and
+  all writes pause for 2.5 s when the object count jumps (level change, reload).
+- If the game rebuilds the objects it notices and rescans, and says so in the log.
 - Connecting locks the game selector so two panels can never write at once.
 - Disconnect / game exit / failed connect resets every switch to off (red).
 - Remembers the last game and UI language in `GearsTrainer.json` next to the script.
 - Top-right buttons switch between Chinese and English, and open an About box with
   the version and repo URL.
+- A `GearsTrainer-writes.log` write trail is kept next to the script (last 5 minutes
+  only), so a crash can be lined up against whatever was written a second earlier.
 
 ### How it works
 
@@ -163,12 +188,18 @@ graph the same way the engine does:
 2. Walk the `UObject` table and follow `UProperty` metadata (`+84` offset,
    `+104` bool mask) to resolve the ammo fields on the `GearWeapon` hierarchy.
 3. Read and write those fields directly: freezing keeps writing the baseline
-   "rounds used" back; refilling zeroes "used" and tops up the reserve.
+   "rounds used" back; refilling zeroes "used" and restores the learned full reserve.
 
 Worth knowing: the number on the HUD is **not stored anywhere** — it is
 `(magazine size − used) + reserve`. That is why scanning for it never works; the
 best you get is a counter inside the GPU driver. Ditching value scanning for the
 object table is what made this project work at all.
+
+Grenades are the exception, and the source of most of the pain: the HUD count is
+**reserve + 1**, where the "+1" is the grenade in hand (the magazine count is always
+1). So "fill to 4" means writing 3 to the reserve; `+0x4B0` is the magazine count the
+game recomputes every frame, so writing it is pointless (it was set to 4 and the HUD
+still showed 1).
 
 For GOW2 and Judgment the ammo offsets are not hardcoded: they are resolved from
 each game's own property table at connect time. If they cannot be resolved, the
@@ -184,8 +215,9 @@ build or TU needs new slots.**
 | GNames slot | `0x83158BC8` | `0x8344D918` | `0x8355A328` |
 | GObjects slot | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | resolved (`+0x4BC` measured) |
-| magazine size | `+0x4AC / +0x4B0` | `+0x458` | resolved (`+0x4C0` measured) |
-| `SpareAmmoCount` | `+0x4AC` | `+0x45C` | resolved (`+0x4C4` measured) |
+| `SpareAmmoCount` | `+0x4AC` (grenades: stock − 1) | `+0x45C` | resolved (`+0x4C4` measured) |
+| magazine size | derived from `+0x4AC / +0x4B0` | `+0x458` | resolved (`+0x4C0` measured) |
+| magazine count (recomputed, read-only) | `+0x4B0` | — | resolved |
 | native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
@@ -222,9 +254,14 @@ repo does exactly that — edit the path for your machine).
 
 ### Limits
 
+- **Single-player only — co-op is not supported.**
 - Slot addresses are build-specific; a different TU or port needs new ones.
 - GOW2 has no usable native infinite-ammo bit — only the two external switches.
   The game simply has no such property.
+- The "full reserve" target is learned per class after connecting: if a weapon is
+  already partially spent when you connect, it only fills to that level until the
+  game restores the weapon to full once.
+- Grenades always fill to 4 (verified on GOW2: reserve 3 + 1 in hand = 4 on the HUD).
 - GOW2 and Judgment resolve ammo fields from the property table; if that table
   changes, the trainer fails to connect instead of writing somewhere random.
 - Closing the trainer does not clear a native flag you switched on; turn it off first.

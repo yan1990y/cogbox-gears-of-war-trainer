@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r10'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r11'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -1766,9 +1766,8 @@ class MainWindow(QMainWindow):
             f"v{APP_VERSION}<br><br>"
             f"{tr('开发者', 'Developer')}: <b>{AUTHOR}</b><br>"
             f"GitHub: <a href='{REPO_URL}'>{REPO_URL}</a><br><br>"
-            f"{tr('只改弹药数值，不动代码段。仅用于单机／合作模式自娱。',
-                  'Changes ammo values only, never patches code. '
-                  'For single-player / co-op use on your own saves.')}")
+            f"{tr('只改弹药数值，不动代码段。', 'Changes ammo values only, never patches code.')}<br>"
+            f"{tr('仅支持单机，不支持合作模式。', 'Single-player only — co-op is not supported.')}")
 
     def on_row_changed(self, row):
         """有作弊开关开着时，禁止切到别的游戏，避免两套写回互相冲突。"""
