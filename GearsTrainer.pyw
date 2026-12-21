@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r6'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r7'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -675,8 +675,8 @@ class Gow2Backend(Gow3Backend):
     exe = 'gow2.exe'
     implemented = True
     has_native = False            # 该作没有可用的原生无限弹药位
-    refill_label = '自动补满\n每次开火后把弹匣补满（不碰备弹字段）'
-    refill_label_en = 'Auto refill\nRefills the magazine after each shot (reserve untouched)'
+    refill_label = '自动补满\n弹匣补满，手雷这类小数量也补回'
+    refill_label_en = 'Auto refill\nRefills the magazine and small items (grenades)'
     native_label = ('游戏原生无限弹药/备弹\n'
                     '切 0x344 bit31、0x2B0 bit28（GOW2 未验证）')
     native_label_en = ('Native infinite ammo/reserve\n'
@@ -696,6 +696,12 @@ class Gow2Backend(Gow3Backend):
     def __init__(self):
         super().__init__()
         self._spare_max = {}
+        self._name_max = {}         # 同类武器见过的最大备弹（手雷补满靠它，才能补到 4 而不是 1）
+
+    def _reset_cache(self):
+        super()._reset_cache()
+        self._spare_max = {}
+        self._name_max = {}
 
     def _instances(self, force=False):
         """按「类是 GearWeap* 的 UClass」判定实例，比顺着 super 链走更稳。"""
@@ -767,7 +773,13 @@ class Gow2Backend(Gow3Backend):
             if last is not None and (last[0] != used or last[1] != spare):
                 self.held = obj
             self._last[obj] = (used, spare)
-            self._spare_max[obj] = max(self._spare_max.get(obj, 0), spare)
+            # 记住这把武器「见过的最好状态」：数值 + 类名。
+            # 类名一起存，是为了防止对象地址被别的武器复用时，把旧枪的上限写进新枪。
+            prev = self._spare_max.get(obj)
+            if prev is None or spare > prev[0]:
+                self._spare_max[obj] = (spare, cname)
+            if spare > self._name_max.get(cname, 0):
+                self._name_max[cname] = spare        # 同类武器共用的容量上限
             res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare, False, obj))
         # 失效判定已经并入 _live()（看类指针还对不对得上），不再靠读失败次数猜
         if res and self.held not in {r[7] for r in res}:
@@ -803,25 +815,38 @@ class Gow2Backend(Gow3Backend):
         return n
 
     def refill(self):
-        """GOW2 只在弹匣层补满，绝不写备弹字段（+0x4AC）。
+        """弹药分两类处理：弹匣靠清已用数，手雷这类靠补小数值。
 
-        22:26 那次崩溃已经把话说清楚了：换关卡瞬间把旧备弹写回去，3 毫秒后
-        游戏在 sub_8234F700 里拿空指针往 +7 写，转储里 r12 正好是 obj+0x4AC，
-        内存里躺着我们写进去的 0x12C。
-        而且这里的备弹是派生量：「备弹 = 弹匣数(+0x4B0) × 每匣容量」，
-        单独改一头，另一头就不成立，游戏拿它算下标必然越界。
-        好在这不影响「无限」：已用数恒为 0，弹匣永远满，就不会触发换弹，
-        备弹也就不会被消耗 —— 备弹保持原样，等于恒定。
+        1) 枪械：把「已用发数」清零就够了。已用恒为 0 → 永不换弹 → 备弹不被消耗。
+           备弹（+0x4AC）是「弹匣数(+0x4B0) × 每匣容量」的派生量，写大数值会打架，
+           22:26 那次崩溃就是往这里写了 300。
+        2) 手雷/烟雾弹这类没有弹匣概念，数量就直接存在备弹字段里（1~4 个），
+           必须写回去，否则扔完就没得补。它们数值小，不参与上面那套派生关系。
+        所以规则是：只补「历史上限 ≤ 32」的对象，且必须同一把武器（类名对得上）。
         """
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, _cname in self._live():
+        for obj, cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
-            used = v[0]
+            used, spare, _mags = v
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
+                n += 1
+            top = self._spare_max.get(obj)
+            if not top:
+                continue
+            top_spare, top_name = top
+            if top_name != cname:
+                continue            # 地址被别的武器复用了，旧上限不可信
+            # 同类武器容量相同：这把可能只剩 1 颗，但同型号的别的实例见过 4 颗
+            top_spare = max(top_spare, self._name_max.get(cname, 0))
+            if not 0 < top_spare <= 32:
+                continue            # 大备弹一律不碰，只补手雷这类小数值
+            if used:
+                continue            # 只在这一帧弹匣满（平静）时补，不和开火/换弹抢
+            if spare < top_spare and self._w32(obj, self.SPARE_OFF, top_spare, 'refill'):
                 n += 1
         return n
 
