@@ -36,26 +36,87 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r3'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r4'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
 #  每写一个值就落一行，目的是让「游戏崩了」和「我们上一秒写了什么」能直接对齐。
+#  文件只保留最近 5 分钟（每 15 秒剪一次），够定位问题，又不会越滚越大。
 #  文件跟着程序走，不进仓库。
 # --------------------------------------------------------------------------- #
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'GearsTrainer-writes.log')
+LOG_KEEP_SEC = 300          # 文件里只留最近 5 分钟
+LOG_TRIM_EVERY = 15.0       # 每 15 秒把过期行从文件里剪掉一次
+LOG_CARRY_LINES = 200       # 启动时接管上一轮末尾这么多行，别让重启把刚崩的现场抹掉
+
 _log_fh = None
+_log_head = ''              # 本进程的文件头（build + pid），重写时要放回第一行
+_log_buf = deque()          # (epoch, 整行)，只保存 5 分钟内的
+_log_trim_at = 0.0
+
+
+def _log_stamp(now):
+    return (time.strftime('%H:%M:%S', time.localtime(now))
+            + f'.{int(now * 1000) % 1000:03d}')
+
+
+def _log_open():
+    """打开日志，顺手接管上一轮的末尾若干行。
+
+    每次启动都重写文件（只留最近 5 分钟），但上一轮最后的记录先接过来，
+    否则重启一次就把「刚崩之前写了什么」抹掉了——那正是最需要看的东西。
+    """
+    global _log_fh, _log_head, _log_buf, _log_trim_at
+    carry = []
+    try:
+        if os.path.exists(LOG_PATH):
+            with open(LOG_PATH, 'r', encoding='utf-8', errors='replace') as f:
+                lines = f.read().splitlines()[-LOG_CARRY_LINES:]
+            carry = [ln for ln in lines if ln and not ln.startswith('=====')]
+    except Exception:
+        carry = []
+    _log_head = (f'===== {time.strftime("%Y-%m-%d %H:%M:%S")} '
+                 f'build {BUILD} pid {os.getpid()} =====')
+    _log_buf = deque((time.time(), ln) for ln in carry)
+    _log_fh = open(LOG_PATH, 'w', encoding='utf-8', buffering=1)
+    _log_fh.write(_log_head + '\n')
+    for ln in carry:
+        _log_fh.write(ln + '\n')
+    _log_trim_at = time.time() + LOG_TRIM_EVERY
+
+
+def _log_rewrite():
+    """把文件重写成「文件头 + 缓冲里的近 5 分钟」。"""
+    global _log_fh
+    try:
+        if _log_fh:
+            _log_fh.close()
+    except Exception:
+        pass
+    tmp = LOG_PATH + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(_log_head + '\n')
+        for _t, ln in _log_buf:
+            f.write(ln + '\n')
+    os.replace(tmp, LOG_PATH)           # 原子替换，写一半崩了也不会留下残文件
+    _log_fh = open(LOG_PATH, 'a', encoding='utf-8', buffering=1)
 
 
 def _log(line):
-    global _log_fh
+    global _log_fh, _log_trim_at
     try:
+        now = time.time()
         if _log_fh is None:
-            _log_fh = open(LOG_PATH, 'a', encoding='utf-8', buffering=1)
-            _log_fh.write(f'\n===== {time.strftime("%Y-%m-%d %H:%M:%S")} '
-                          f'build {BUILD} pid {os.getpid()} =====\n')
-        _log_fh.write(time.strftime('%H:%M:%S')
-                      + f'.{int(time.time() * 1000) % 1000:03d} {line}\n')
+            _log_open()
+        text = f'{_log_stamp(now)} {line}'
+        _log_fh.write(text + '\n')      # 先落盘：崩溃时这一行必须已经在文件里
+        _log_buf.append((now, text))
+        cut = now - LOG_KEEP_SEC
+        while _log_buf and _log_buf[0][0] < cut:
+            _log_buf.popleft()
+        if now >= _log_trim_at:
+            _log_trim_at = now + LOG_TRIM_EVERY
+            _log_rewrite()
     except Exception:
         pass
 
