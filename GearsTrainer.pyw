@@ -14,6 +14,7 @@
 import ctypes
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -36,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r11'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r12'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -699,11 +700,11 @@ class Gow2Backend(Gow3Backend):
 
     USED_OFF = 0x4A4
     SPARE_OFF = 0x4AC
-    MAGS_OFF = 0x4B0
-    FLAG_OFF = 0x344              # bInfiniteAmmo（未启用）
+    MAGS_OFF = 0x4B0              # InitialMagazines（常数，不是剩余弹匣数）
+    MAGSIZE_OFF = 0x418           # WeaponMagSize (float)：每匣容量
+    CAP_OFF = 0x41C               # WeaponMaxSpareAmmo (float)：备弹上限，每把枪各不相同
+    FLAG_OFF = 0x2B0              # bInfiniteSpareAmmo（该作没有实际作用，按钮已去掉）
     INF_SPARE_BIT = 0x80000000
-    GRENADE_MAX = 4               # 战役手雷上限 4 颗（实测：扔 2 颗后仍可继续持有 4 颗）
-    GRENADE_SPARE = 3             # HUD 颗数 = 备弹 + 1（手上那颗），所以补满 4 颗 = 备弹写 3
 
     def __init__(self):
         super().__init__()
@@ -771,6 +772,26 @@ class Gow2Backend(Gow3Backend):
             return None         # 数值离谱 = 这块内存已经不属于武器了，别读、更别写
         return used, spare, mags
 
+    def _f32(self, obj, off):
+        """读一个 float 属性（UE3 里 guest 是大端，直接 unpack）。"""
+        raw = self._rd(obj + off, 4)
+        if not raw or len(raw) != 4:
+            return None
+        v = struct.unpack('>f', raw)[0]
+        if v != v or abs(v) > 1e6:
+            return None
+        return v
+
+    def _caps(self, obj):
+        """(每匣容量, 备弹上限)：直接读游戏自己的设计字段。
+
+        +0x418 = WeaponMagSize(float)、+0x41C = WeaponMaxSpareAmmo(float)，
+        偏移是用已知的 AmmoUsedCount=+0x4A4 当锚点在属性表里反推出来的
+        （2 代 UProperty 的偏移字段在 +0x64，不是 3 代的 +0x54）。
+        读不到就返回 (None, None)，由调用方退回「学到的最大值」。
+        """
+        return self._f32(obj, self.MAGSIZE_OFF), self._f32(obj, self.CAP_OFF)
+
     def rows(self):
         res = []
         for obj, cname in self._live():
@@ -778,7 +799,8 @@ class Gow2Backend(Gow3Backend):
             if v is None:
                 continue
             used, spare, mags = v
-            mag = (spare // mags) if mags else 0
+            mag_f, _cap_f = self._caps(obj)
+            mag = int(round(mag_f)) if mag_f and mag_f > 0 else (spare // mags if mags else 0)
             if mag and used > mag:
                 mag = used
             last = self._last.get(obj)
@@ -791,7 +813,7 @@ class Gow2Backend(Gow3Backend):
             if prev is None or spare > prev[0]:
                 self._spare_max[obj] = (spare, cname)
             if spare > self._name_max.get(cname, 0):
-                self._name_max[cname] = spare        # 同类武器共用的容量上限
+                self._name_max[cname] = spare        # 同类武器共用的容量上限（读不到设计值时兜底）
             res.append((f'0x{obj:08X}', cname, used, mag, mag - used, spare, False, obj))
         # 失效判定已经并入 _live()（看类指针还对不对得上），不再靠读失败次数猜
         if res and self.held not in {r[7] for r in res}:
@@ -827,17 +849,16 @@ class Gow2Backend(Gow3Backend):
         return n
 
     def refill(self):
-        """弹药分两类处理：枪械清「已用发数」，手雷补「备弹」。
+        """补满 = 已用清零 + 备弹补到「这把枪自己的上限」。
 
-        1) 枪械：把「已用发数」清零就够了。已用恒为 0 → 永不换弹 → 备弹不被消耗。
-           备弹（+0x4AC）是「弹匣数(+0x4B0) × 每匣容量」的派生量，写大数值会打架，
-           22:26 那次崩溃就是往这里写了 300。
-        2) 手雷/烟雾弹（类名含 Grenade）：差分实测（2026-12-21，扔一颗 2→1）
-           HUD 上显示的颗数 = 备弹(+0x4AC) + 1，那「+1」是手上那颗（弹匣数恒为 1），
-           所以补满 4 颗 = 备弹写 3；弹匣数字段千万别动，游戏每帧会把它算回 1。
-        3) 枪械的备弹上限不写死：平静时刻读到多大就记多大（同类武器共享），
-           之后备弹被换弹消耗掉，就补回这个上限，所以「补满」是补到满弹时的数值。
-        其余小数值对象仍走「历史上限 ≤ 32 才补备弹」的兜底规则。
+        上限不是猜的，也不是写死的常量：直接读游戏设计字段
+        `+0x41C WeaponMaxSpareAmmo`（float），每把枪各不相同
+        （实测 Lancer 500、手枪 120、霰弹 31、狙击 23、手雷 3）。
+        手雷也是同一套：它的上限就是 3，HUD 显示 3+1=4 颗。
+        读不到设计值（老版本/字段变了）时，退回「同类武器见过的最大备弹」，
+        再不行就什么都不写。
+
+        写入闸门：已用必须为 0（平静时刻，不和开火/换弹抢），且只往上抬。
         """
         if not self._churn_gate():
             return 0
@@ -849,34 +870,18 @@ class Gow2Backend(Gow3Backend):
             used, spare, mags = v
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
-            if 'Grenade' in cname:
-                # 只在平静时刻补（手上那颗没被消耗），且只往上抬，不往下压
-                if not used and 0 <= spare < self.GRENADE_SPARE and mags == 1:
-                    if self._w32(obj, self.SPARE_OFF, self.GRENADE_SPARE, 'grenade'):
-                        n += 1
-                continue
-            # 学到上限：平静时刻（弹匣满）的备弹就是这个类满弹时的数值
-            if not used and spare > self._cap.get(cname, 0):
+            _mag_f, cap_f = self._caps(obj)
+            cap = int(round(cap_f)) if cap_f and cap_f > 0 else 0
+            if not 0 < cap <= 100000:
+                cap = self._cap.get(cname, 0)        # 兜底：见过的最大值
+            if not used and spare > cap and cap > 0:
+                self._cap[cname] = spare             # 实际比设计值还高（改过的档），以实际为准
+                cap = spare
+            elif not used and spare > self._cap.get(cname, 0):
                 self._cap[cname] = spare
-            cap = self._cap.get(cname, 0)
-            if not used and 32 < cap <= 5000:
-                if spare < cap and self._w32(obj, self.SPARE_OFF, cap, 'refill'):
+            if not used and 0 < cap <= 100000 and spare < cap:
+                if self._w32(obj, self.SPARE_OFF, cap, 'refill'):
                     n += 1
-                continue
-            top = self._spare_max.get(obj)
-            if not top:
-                continue
-            top_spare, top_name = top
-            if top_name != cname:
-                continue            # 地址被别的武器复用了，旧上限不可信
-            # 同类武器容量相同：这把可能只剩 1 颗，但同型号的别的实例见过 4 颗
-            top_spare = max(top_spare, self._name_max.get(cname, 0))
-            if not 0 < top_spare <= 32:
-                continue            # 大备弹一律不碰，只补手雷这类小数值
-            if used:
-                continue            # 只在这一帧弹匣满（平静）时补，不和开火/换弹抢
-            if spare < top_spare and self._w32(obj, self.SPARE_OFF, top_spare, 'refill'):
-                n += 1
         return n
 
     def set_native_flag(self, on):
@@ -887,9 +892,11 @@ class Gow2Backend(Gow3Backend):
             return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
                       'GearWeapon class not found — still loading, or a different build')
         return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
-                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x4A4/+0x4AC（+0x4B0 弹匣数）',
+                  f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x4A4/+0x4AC，'
+                  f'每匣 +0x418、上限 +0x41C（运行时读取）',
                   f'GObjects {self.info.get("objects", 0):,} objects · '
-                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x4A4/+0x4AC (+0x4B0 mags)')
+                  f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x4A4/+0x4AC · '
+                  f'mag +0x418, cap +0x41C (read at runtime)')
 
 
 class GowjBackend(Gow3Backend):

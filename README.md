@@ -33,8 +33,10 @@ Not affiliated with COGBox or Xbox Game Studios.
 | 自动补满：手雷补到 4 颗 | ✅ | ✅ | ✅ |
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-「补满」不是补一个弹匣，而是补到**连接后见过的最满状态**：枪械的备弹上限是按类记下来的
-（比如 Lancer 记成 500），换弹把备弹打下去后一秒内补回 500；手雷则固定补到 4 颗。
+「补满」不是补一个弹匣，而是补到**这把枪自己的设计上限**：直接读 `GearWeapon` 上的
+`WeaponMaxSpareAmmo`（`+0x41C`，float）和 `WeaponMagSize`（`+0x418`，float），
+每把枪都不一样——实测 Lancer 500、手枪 120、霰弹 31、狙击 23、手雷 3（HUD 显示 3+1=4 颗）。
+读不到该字段时，退回“连接后见过的最大备弹”，再不行就不写。
 
 除了三个作弊开关，界面本身还有这些行为：
 
@@ -66,8 +68,12 @@ Not affiliated with COGBox or Xbox Game Studios.
 按备弹重算出来的派生量，写它会被立刻算回去（曾经写成 4，HUD 依然显示 1）。
 
 审判的弹药偏移不写死，而是连接时从它自己的对象属性表现场解析；解析不到就直接报连接失败，
-绝不往猜出来的地址写。2 代刚好相反，是三作里唯一用固定偏移的（`+0x4A4` / `+0x4AC` / `+0x4B0`），
-换了 build 就得重新确认这几个数。
+绝不往猜出来的地址写。2 代则是固定偏移（`+0x4A4` / `+0x4AC`），但“每把枪各不相同”的
+上限（`WeaponMaxSpareAmmo`）是运行时从武器对象上读的，不是常量。
+
+顺带一个 2 代的坑：它的 `UProperty` 布局和 3 代／审判不一样，属性偏移字段在 `+0x64`
+（3 代是 `+0x54`）。一开始用 3 代的布局去读，读出来全是 0 和垃圾，所以早期只能硬扫实例；
+后来拿已知的 `AmmoUsedCount = +0x4A4` 当锚点反推，才把 `+0x64` 找出来。
 
 ### 字段与槽位
 
@@ -79,8 +85,9 @@ Not affiliated with COGBox or Xbox Game Studios.
 | GObjects 槽位 | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | 连接时解析（实测 `+0x4BC`） |
 | `SpareAmmoCount` | `+0x4AC`（手雷 = 库存 − 1） | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
-| 每匣容量 | 由 `+0x4AC / +0x4B0` 反推 | `+0x458` | 连接时解析（实测 `+0x4C0`） |
-| 弹匣数（每帧重算，只读不写） | `+0x4B0` | — | 连接时解析 |
+| `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x458`（int） | 连接时解析（实测 `+0x4C0`） |
+| `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | — | — |
+| `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
@@ -116,8 +123,8 @@ pythonw GearsTrainer.pyw
 - **仅支持单机，不支持合作模式**。
 - 槽位地址是特定 build 的；换了 TU 或别的移植版本要重新找槽位。
 - 2 代没有可用的原生无限弹药位，只有两个外部开关（这是游戏本身没有这个属性，不是没找到）。
-- 枪械的「满弹上限」是连接后按类学出来的：如果连上时这把枪就是残弹，只会补到这一档，
-  等它在游戏里恢复到满弹一次之后，上限才会被记住。
+- 枪械的备弹上限直接读游戏的 `WeaponMaxSpareAmmo`（每把枪不同）；万一该字段读不到
+  （别的 build），会退回“连接后见过的最大备弹”，再不行就不写。
 - 手雷固定补到 4 颗（2 代实战验证；备弹写 3 + 手上 1 颗 = HUD 4）。
 - 审判和 2 代的弹药字段靠属性表解析，属性表结构变了会直接连不上，而不是乱写。
 - 关闭修改器不会撤销已经打开的原生标志位，需要先点一下关掉再退出。
@@ -158,10 +165,12 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 | Auto refill: grenades back to 4 | ✅ | ✅ | ✅ |
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-"Refill" does not mean one magazine — it fills to **the fullest state seen since
-connecting**. Each weapon class remembers its reserve cap (a Lancer is learned as
-500), so after a reload drops the reserve it climbs back to 500 within a second.
-Grenades are always filled to 4.
+"Refill" does not mean one magazine — it fills to **the weapon's own design cap**,
+read straight from `WeaponMaxSpareAmmo` (`+0x41C`, float) and `WeaponMagSize`
+(`+0x418`, float) on the `GearWeapon`. Every weapon differs: measured values are
+Lancer 500, pistol 120, shotgun 31, sniper 23, grenade 3 (HUD shows 3+1 = 4).
+If the field cannot be read, the trainer falls back to "largest reserve seen since
+connecting", and writes nothing at all if even that is unknown.
 
 Beyond the three switches:
 
@@ -204,8 +213,14 @@ still showed 1).
 
 Judgment's ammo offsets are not hardcoded: they are resolved from its own property
 table at connect time, and if that fails the trainer refuses to connect instead of
-writing to a guessed address. GOW2 is the opposite — it is the only title here with
-fixed offsets (`+0x4A4` / `+0x4AC` / `+0x4B0`), so a new build means re-checking them.
+writing to a guessed address. GOW2 uses fixed offsets (`+0x4A4` / `+0x4AC`), but the
+per-weapon cap (`WeaponMaxSpareAmmo`) is read from the weapon object at runtime
+rather than baked in.
+
+One GOW2 trap worth recording: its `UProperty` layout differs from GOW3/Judgment —
+the offset field sits at `+0x64`, not `+0x54`. Reading it with the GOW3 layout gave
+zeros and garbage, which is why the first versions had to scan the instance instead.
+It was found by anchoring on the known `AmmoUsedCount = +0x4A4`.
 
 ### Offsets
 
@@ -218,8 +233,9 @@ build or TU needs new slots.**
 | GObjects slot | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | resolved (`+0x4BC` measured) |
 | `SpareAmmoCount` | `+0x4AC` (grenades: stock − 1) | `+0x45C` | resolved (`+0x4C4` measured) |
-| magazine size | derived from `+0x4AC / +0x4B0` | `+0x458` | resolved (`+0x4C0` measured) |
-| magazine count (recomputed, read-only) | `+0x4B0` | — | resolved |
+| `WeaponMagSize` (per-mag cap, float) | `+0x418` | `+0x458` (int) | resolved (`+0x4C0` measured) |
+| `WeaponMaxSpareAmmo` (reserve cap, float) | `+0x41C` | — | — |
+| `InitialMagazines` (constant, read-only) | `+0x4B0` | — | resolved |
 | native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
@@ -260,9 +276,9 @@ repo does exactly that — edit the path for your machine).
 - Slot addresses are build-specific; a different TU or port needs new ones.
 - GOW2 has no usable native infinite-ammo bit — only the two external switches.
   The game simply has no such property.
-- The "full reserve" target is learned per class after connecting: if a weapon is
-  already partially spent when you connect, it only fills to that level until the
-  game restores the weapon to full once.
+- Reserve caps are read from the game's own `WeaponMaxSpareAmmo` (each weapon
+  differs). If that field is unreadable on some other build, the trainer falls back
+  to the largest reserve seen since connecting, and writes nothing if it has none.
 - Grenades always fill to 4 (verified on GOW2: reserve 3 + 1 in hand = 4 on the HUD).
 - GOW2 and Judgment resolve ammo fields from the property table; if that table
   changes, the trainer fails to connect instead of writing somewhere random.
