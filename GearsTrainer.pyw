@@ -36,6 +36,38 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
+BUILD = '2026-12-21 f9b3775'
+
+# --------------------------------------------------------------------------- #
+#  写入留痕
+#  每写一个值就落一行，目的是让「游戏崩了」和「我们上一秒写了什么」能直接对齐。
+#  文件跟着程序走，不进仓库。
+# --------------------------------------------------------------------------- #
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'GearsTrainer-writes.log')
+_log_fh = None
+
+
+def _log(line):
+    global _log_fh
+    try:
+        if _log_fh is None:
+            _log_fh = open(LOG_PATH, 'a', encoding='utf-8', buffering=1)
+            _log_fh.write(f'\n===== {time.strftime("%Y-%m-%d %H:%M:%S")} '
+                          f'build {BUILD} pid {os.getpid()} =====\n')
+        _log_fh.write(time.strftime('%H:%M:%S')
+                      + f'.{int(time.time() * 1000) % 1000:03d} {line}\n')
+    except Exception:
+        pass
+
+
+def log_event(msg):
+    _log('EVENT ' + msg)
+
+
+def log_write(tag, obj, off, val):
+    _log(f'WRITE {tag} obj=0x{obj:08X} off=+0x{off:X} val={val}')
+
+
 LANG = 'zh'          # 'zh' / 'en'，启动时从配置里读
 
 
@@ -241,6 +273,13 @@ class Gow3Backend(BaseBackend):
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
 
+    def _w32(self, obj, off, val, tag):
+        """所有写入都走这里：写成功就落一行痕，崩溃时能直接对上时间。"""
+        if self.proc.write(self.GUEST + obj + off, val.to_bytes(4, 'big')):
+            log_write(tag, obj, off, val)
+            return True
+        return False
+
     def _u32(self, addr):
         b = self._rd(addr, 4)
         return None if not b or len(b) < 4 else int.from_bytes(b, 'big')
@@ -331,8 +370,10 @@ class Gow3Backend(BaseBackend):
             (good if self._verify(obj, cls) else bad).append((obj, cname))
         if bad:
             for obj, _cname in bad:
+                log_event(f'drop obj=0x{obj:08X} (class changed or object gone)')
                 self._forget(obj)
             if len(bad) >= 3 and len(bad) * 2 >= len(inst):
+                log_event(f'rescan: {len(bad)}/{len(inst)} weapon objects gone')
                 self.invalidate()
                 self._auto_rescan = True
                 return []
@@ -456,11 +497,9 @@ class Gow3Backend(BaseBackend):
                 self._snap[obj] = (used, spare)
                 continue
             used0, spare0 = self._snap[obj]
-            if used != used0 and self.proc.write(self.GUEST + obj + self.USED_OFF,
-                                                 used0.to_bytes(4, 'big')):
+            if used != used0 and self._w32(obj, self.USED_OFF, used0, 'freeze'):
                 n += 1
-            if spare != spare0 and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
-                                                   spare0.to_bytes(4, 'big')):
+            if spare != spare0 and self._w32(obj, self.SPARE_OFF, spare0, 'freeze'):
                 n += 1
         return n
 
@@ -473,10 +512,9 @@ class Gow3Backend(BaseBackend):
             used, mag, spare, _flag = v
             if mag <= 0 and spare <= 1:
                 continue
-            if used and self.proc.write(self.GUEST + obj + self.USED_OFF, (0).to_bytes(4, 'big')):
+            if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
-            if spare < mag and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
-                                               mag.to_bytes(4, 'big')):
+            if spare < mag and self._w32(obj, self.SPARE_OFF, mag, 'refill'):
                 n += 1
         return n
 
@@ -488,8 +526,7 @@ class Gow3Backend(BaseBackend):
                 continue
             flag = v[3]
             nv = (flag | self.INF_SPARE_BIT) if on else (flag & ~self.INF_SPARE_BIT)
-            if nv != flag and self.proc.write(self.GUEST + obj + self.FLAG_OFF,
-                                              nv.to_bytes(4, 'big')):
+            if nv != flag and self._w32(obj, self.FLAG_OFF, nv, 'native'):
                 n += 1
         return n
 
@@ -631,11 +668,9 @@ class Gow2Backend(Gow3Backend):
                 self._snap[obj] = (used, spare)
                 continue
             used0, spare0 = self._snap[obj]
-            if used != used0 and self.proc.write(self.GUEST + obj + self.USED_OFF,
-                                                 used0.to_bytes(4, 'big')):
+            if used != used0 and self._w32(obj, self.USED_OFF, used0, 'freeze'):
                 n += 1
-            if spare != spare0 and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
-                                                   spare0.to_bytes(4, 'big')):
+            if spare != spare0 and self._w32(obj, self.SPARE_OFF, spare0, 'freeze'):
                 n += 1
         return n
 
@@ -646,11 +681,10 @@ class Gow2Backend(Gow3Backend):
             if v is None:
                 continue
             used, spare, _mags = v
-            if used and self.proc.write(self.GUEST + obj + self.USED_OFF, (0).to_bytes(4, 'big')):
+            if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
             top = self._spare_max.get(obj, spare)
-            if spare < top and self.proc.write(self.GUEST + obj + self.SPARE_OFF,
-                                               top.to_bytes(4, 'big')):
+            if spare < top and self._w32(obj, self.SPARE_OFF, top, 'refill'):
                 n += 1
         return n
 
@@ -1026,6 +1060,7 @@ class Worker(QThread):
                 self.logLine.emit(tr('已取消连接', 'Connection cancelled'))
                 return
             self.stateChanged.emit(True, b.proc.pid)
+            log_event(f'connected {b.exe} pid={b.proc.pid}')
             self.logLine.emit(tr(f'已连接 PID {b.proc.pid}｜{b.hint()}',
                                  f'Connected — PID {b.proc.pid} | {b.hint()}'))
             self.rowsReady.emit(rs)
@@ -1040,6 +1075,7 @@ class Worker(QThread):
             self.freeze = False
             self.refill = False
             self.last_reason = 'disconnect'
+            log_event('disconnected')
             self.stateChanged.emit(False, 0)
             self.rowsReady.emit([])
             self.logLine.emit(tr('已断开', 'Disconnected'))
@@ -1574,6 +1610,7 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    log_event('program started')       # 每次启动落一行，用来确认跑的是哪一版、什么时候启动的
     bootstrap_config()                 # 语言 / 上次选的作品
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
