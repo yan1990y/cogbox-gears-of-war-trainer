@@ -38,7 +38,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 - 3 代：Lancer 360（每匣 60）、手枪 72（12）、霰弹 31（8）、狙击 23（1）、手雷 3
 - 2 代：Lancer 500（50）、手枪 120（12）、霰弹 31（8）、狙击 23（1）、手雷 3（HUD 3+1=4 颗）
-- 审判：该字段存在时同样直接读，不存在就退回“连接后见过的最大备弹”，再不行就不写。
+- 审判：Lancer 360（60）、手枪 72（12）、霰弹 31（8）、手雷 3；偏移不写死，连接时从属性表解析
+  （实测 `+0x424` / `+0x420`）
 
 除了三个作弊开关，界面本身还有这些行为：
 
@@ -88,8 +89,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 | GObjects 槽位 | `0x83158BF4` | `0x8344D958` | `0x8355A368` |
 | `AmmoUsedCount` | `+0x4A4` | `+0x454` | 连接时解析（实测 `+0x4BC`） |
 | `SpareAmmoCount` | `+0x4AC`（手雷 = 库存 − 1） | `+0x45C` | 连接时解析（实测 `+0x4C4`） |
-| `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x3BC` | 连接时解析（实测 `+0x4C0`） |
-| `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | `+0x3C0` | 连接时解析（有则用） |
+| `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x3BC` | `+0x420`（连接时解析） |
+| `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | `+0x3C0` | `+0x424`（连接时解析） |
 | `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
@@ -175,8 +176,9 @@ Measured:
 - GOW3: Lancer 360 (60/mag), pistol 72 (12), shotgun 31 (8), sniper 23 (1), grenade 3
 - GOW2: Lancer 500 (50), pistol 120 (12), shotgun 31 (8), sniper 23 (1), grenade 3
   (HUD shows 3+1 = 4)
-- Judgment: read the same way when the field exists; otherwise it falls back to the
-  largest reserve seen since connecting, and writes nothing if even that is unknown.
+- Judgment: Lancer 360 (60), pistol 72 (12), shotgun 31 (8), grenade 3; offsets are not
+  hardcoded — resolved from its property table (`+0x424` / `+0x420` measured). If the
+  field is missing, it falls back to the largest reserve seen since connecting.
 
 Beyond the three switches:
 
