@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r9'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r10'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -352,6 +352,7 @@ class Gow3Backend(BaseBackend):
         self._objcount = 0          # 上一次看到的 UObject 总数
         self._objcount_ts = 0.0
         self._quiet_until = 0.0     # 对象数突变后的静默期：这期间只读不写
+        self._cap = {}              # 类名 -> 见过的最大备弹（= 补满的目标值）
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -447,6 +448,7 @@ class Gow3Backend(BaseBackend):
         self._cls_cache = {}
         self._last = {}
         self.held = None
+        self._cap = {}
 
     def _forget(self, obj):
         """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
@@ -628,7 +630,7 @@ class Gow3Backend(BaseBackend):
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, _cname in self._live():
+        for obj, cname in self._live():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -637,7 +639,15 @@ class Gow3Backend(BaseBackend):
                 continue
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
-            if spare < mag and self._w32(obj, self.SPARE_OFF, mag, 'refill'):
+            # 学到上限：平静时刻（弹匣满）读到的备弹就是这把枪满弹时的数值，
+            # 之后备弹掉下去（换弹消耗）就直接补回这个上限，而不是只补一个弹匣。
+            if not used and spare > self._cap.get(cname, 0):
+                self._cap[cname] = spare
+            top = self._cap.get(cname, 0)
+            if not used and 32 < top <= 5000:
+                if spare < top and self._w32(obj, self.SPARE_OFF, top, 'refill'):
+                    n += 1
+            elif spare < mag and self._w32(obj, self.SPARE_OFF, mag, 'refill'):
                 n += 1
         return n
 
@@ -825,6 +835,8 @@ class Gow2Backend(Gow3Backend):
         2) 手雷/烟雾弹（类名含 Grenade）：差分实测（2026-12-21，扔一颗 2→1）
            HUD 上显示的颗数 = 备弹(+0x4AC) + 1，那「+1」是手上那颗（弹匣数恒为 1），
            所以补满 4 颗 = 备弹写 3；弹匣数字段千万别动，游戏每帧会把它算回 1。
+        3) 枪械的备弹上限不写死：平静时刻读到多大就记多大（同类武器共享），
+           之后备弹被换弹消耗掉，就补回这个上限，所以「补满」是补到满弹时的数值。
         其余小数值对象仍走「历史上限 ≤ 32 才补备弹」的兜底规则。
         """
         if not self._churn_gate():
@@ -842,6 +854,14 @@ class Gow2Backend(Gow3Backend):
                 if not used and 0 <= spare < self.GRENADE_SPARE and mags == 1:
                     if self._w32(obj, self.SPARE_OFF, self.GRENADE_SPARE, 'grenade'):
                         n += 1
+                continue
+            # 学到上限：平静时刻（弹匣满）的备弹就是这个类满弹时的数值
+            if not used and spare > self._cap.get(cname, 0):
+                self._cap[cname] = spare
+            cap = self._cap.get(cname, 0)
+            if not used and 32 < cap <= 5000:
+                if spare < cap and self._w32(obj, self.SPARE_OFF, cap, 'refill'):
+                    n += 1
                 continue
             top = self._spare_max.get(obj)
             if not top:
