@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r7'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r9'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -692,6 +692,8 @@ class Gow2Backend(Gow3Backend):
     MAGS_OFF = 0x4B0
     FLAG_OFF = 0x344              # bInfiniteAmmo（未启用）
     INF_SPARE_BIT = 0x80000000
+    GRENADE_MAX = 4               # 战役手雷上限 4 颗（实测：扔 2 颗后仍可继续持有 4 颗）
+    GRENADE_SPARE = 3             # HUD 颗数 = 备弹 + 1（手上那颗），所以补满 4 颗 = 备弹写 3
 
     def __init__(self):
         super().__init__()
@@ -815,14 +817,15 @@ class Gow2Backend(Gow3Backend):
         return n
 
     def refill(self):
-        """弹药分两类处理：弹匣靠清已用数，手雷这类靠补小数值。
+        """弹药分两类处理：枪械清「已用发数」，手雷补「备弹」。
 
         1) 枪械：把「已用发数」清零就够了。已用恒为 0 → 永不换弹 → 备弹不被消耗。
            备弹（+0x4AC）是「弹匣数(+0x4B0) × 每匣容量」的派生量，写大数值会打架，
            22:26 那次崩溃就是往这里写了 300。
-        2) 手雷/烟雾弹这类没有弹匣概念，数量就直接存在备弹字段里（1~4 个），
-           必须写回去，否则扔完就没得补。它们数值小，不参与上面那套派生关系。
-        所以规则是：只补「历史上限 ≤ 32」的对象，且必须同一把武器（类名对得上）。
+        2) 手雷/烟雾弹（类名含 Grenade）：差分实测（2026-12-21，扔一颗 2→1）
+           HUD 上显示的颗数 = 备弹(+0x4AC) + 1，那「+1」是手上那颗（弹匣数恒为 1），
+           所以补满 4 颗 = 备弹写 3；弹匣数字段千万别动，游戏每帧会把它算回 1。
+        其余小数值对象仍走「历史上限 ≤ 32 才补备弹」的兜底规则。
         """
         if not self._churn_gate():
             return 0
@@ -831,9 +834,15 @@ class Gow2Backend(Gow3Backend):
             v = self._read_ammo(obj)
             if v is None:
                 continue
-            used, spare, _mags = v
+            used, spare, mags = v
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
+            if 'Grenade' in cname:
+                # 只在平静时刻补（手上那颗没被消耗），且只往上抬，不往下压
+                if not used and 0 <= spare < self.GRENADE_SPARE and mags == 1:
+                    if self._w32(obj, self.SPARE_OFF, self.GRENADE_SPARE, 'grenade'):
+                        n += 1
+                continue
             top = self._spare_max.get(obj)
             if not top:
                 continue
