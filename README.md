@@ -43,6 +43,10 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 除了三个作弊开关，界面本身还有这些行为：
 
+- **只动玩家自己手上的武器**：靠 `GearWeapon.Instigator → Pawn.Controller` 判归属，
+  控制器是 `PlayerController` 才算玩家的；敌人的枪、队友（AI 队友）的枪、场景里的无主枪一个字节都不碰。
+  这两个偏移同样不写死，连接时从属性表里按名字解析；万一读出来不像个 `Pawn`，立刻放弃过滤、
+  退回「按类名排除敌人」的老办法，绝不用错偏移去写。
 - 连接时扫一次武器实例并缓存，平时每轮只读十几个对象的几十字节。
 - 每轮写前先验类指针（地址被别的对象复用了就跳过这一条），并在对象总数突变（换关卡／读档）时静默 2.5 秒不写。
 - 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
@@ -197,6 +201,12 @@ Measured:
 
 Beyond the three switches:
 
+- **Player-held weapons only.** Ownership is decided by `GearWeapon.Instigator → Pawn.Controller`:
+  only a pawn driven by a `PlayerController` counts. Enemy guns, AI squadmate guns and
+  loose level weapons are never touched — not one byte. Both offsets are resolved from the
+  property table by name at connect time; if what comes back doesn't look like a `Pawn`,
+  the filter is dropped immediately and it falls back to excluding enemies by class name,
+  so a wrong offset can never be used to write.
 - Weapon instances are scanned once on connect and cached; steady state reads a
   few dozen bytes from a dozen objects.
 - Every write is gated by a class-pointer check (a reused address is skipped) and

@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r17'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r18'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -223,8 +223,8 @@ class BaseBackend:
     native_label = ''
     native_label_en = ''
     # 「自动补满」按钮的说明文字，各作按自己能做到的事改
-    refill_label = '自动补满\n弹匣归零已用、备弹推回满值'
-    refill_label_en = 'Auto refill\nZeroes rounds used, tops the reserve up'
+    refill_label = '自动补满\n只补玩家手上的枪：弹匣归零已用、备弹推到上限'
+    refill_label_en = 'Auto refill\nPlayer weapons only: zeroes rounds used, tops the reserve up'
 
     def __init__(self):
         self.proc = None
@@ -334,6 +334,10 @@ class Gow3Backend(BaseBackend):
     CLS_OFF = 52
     SUPER_OFF = 64
     NAME_TEXT = 8
+    OUTER_OFF = 40            # UObject / UProperty 的 Outer
+    PROP_OFF = 0x54           # UProperty 里「属性在对象上的偏移」字段
+    PROP_CLS = ('IntProperty', 'ByteProperty', 'UInt32Property', 'BoolProperty',
+                'FloatProperty', 'ObjectProperty')
 
     USED_OFF = 0x454          # AmmoUsedCount (int)
     MAG_OFF = 0x458           # CriticalAmmoCount (int) = 每匣容量
@@ -363,6 +367,16 @@ class Gow3Backend(BaseBackend):
         self._ptrs = None           # 缓存的对象指针表（补扫用，项数变了才重读）
         self._ptrs_n = 0
         self._ptrs_ts = 0.0
+        # 归属判定：只动玩家自己手上的武器（敌人、队友一概不碰）
+        self.inst_off = None        # GearWeapon.Instigator（指向持有者 Pawn）
+        self.ctrl_off = None        # Pawn.Controller（玩家的是 PlayerController，AI 的是 AIController）
+        self.owner_ok = False       # 两个偏移都解析出来了才按归属过滤
+        self._own = {}              # 武器对象 -> 是不是玩家的（每把只判一次）
+        self._pc_cache = {}         # Pawn -> 是不是玩家操控
+        self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
+        self._owner_told = False    # 归属不明只记一次日志，别刷屏
+        self._usable_logged = False  # 每次连接只在日志里报一次「接管了几把玩家武器」
+        self._meta = None           # 连接时那一次对象表遍历的结果（属性表 + 类名表）
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -434,13 +448,190 @@ class Gow3Backend(BaseBackend):
         return None
 
     def _after_connect(self):
-        self.gw_cls = self._find_class('GearWeapon')
+        meta = self._meta_scan()
+        if not meta:
+            return False
+        self.gw_cls = meta['classes'].get('GearWeapon')
         if not self.gw_cls:
             return False
+        self._resolve_owner_fields()
         count = self._u32(self.GOBJECTS + 4) or 0
         self.info = dict(objects=count, gearweapon=self.gw_cls)
         self.invalidate()
+        self._meta = None
         return 0 < count < 800000
+
+    # ---------------- 属性表：一次遍历，类名表和属性一起收 ----------------
+    def _meta_scan(self):
+        """遍历一遍对象表，只留下「类对象」和「属性对象」。
+
+        连接时只跑一次，供两件事共用：① 找 GearWeapon / Pawn / Controller 类指针；
+        ② 解析属性的偏移（审判的弹药字段、各作的 Instigator/Controller 归属字段）。
+        全表 20 万项的原始指针不保留，筛完只剩几万个，内存和重读都省。
+        """
+        if self._meta is not None:
+            return self._meta
+        ptrs, _count = self._obj_table()
+        if not ptrs:
+            return None
+        clsname, classes, objs = {}, {}, []
+        for obj in ptrs:
+            if self.cancel:
+                return None
+            if not obj:
+                continue
+            head = self._rd(obj + self.NAME_OFF, 12)
+            if not head or len(head) != 12:
+                continue
+            nidx = int.from_bytes(head[0:4], 'big')
+            cls = int.from_bytes(head[8:12], 'big')
+            if not cls:
+                continue
+            cn = clsname.get(cls)
+            if cn is None:
+                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
+                clsname[cls] = cn
+            if cn == 'Class':
+                classes.setdefault(self._name(nidx), obj)
+            elif cn in self.PROP_CLS:
+                objs.append((obj, nidx, cls, cn))
+        self._meta = dict(classes=classes, objs=objs)
+        return self._meta
+
+    def _hier(self, cls):
+        """类指针 -> 它的整条继承链（含自己）。"""
+        out = {}
+        c, i = cls, 0
+        while c and c not in out and i < 16:
+            out[c] = i
+            c = self._u32(c + self.SUPER_OFF)
+            i += 1
+        return out
+
+    def _resolve_owner_fields(self):
+        """解析「这把枪在谁手上」需要两个属性偏移：
+
+        1. `GearWeapon.Instigator`（UE3 的 Actor 字段）→ 持有者 Pawn；
+        2. `Pawn.Controller` → 控制器。玩家的是 PlayerController，队友/敌人是 AIController。
+
+        偏移不写死：从属性表里按名字找，Outer 必须落在对应类的继承链上。
+        找不到就 owner_ok=False，退回「按类名黑名单」的老行为，并在日志里留一条。
+        """
+        meta = self._meta_scan()
+        self.inst_off = self.ctrl_off = None
+        self.owner_ok = False
+        if not meta or not self.gw_cls:
+            return False
+        wh = self._hier(self.gw_cls)
+        pawn_cls = meta['classes'].get('Pawn')
+        ctrl_cls = meta['classes'].get('Controller')
+        ph = self._hier(pawn_cls) if pawn_cls else {}
+        ch = self._hier(ctrl_cls) if ctrl_cls else {}
+        inst, ctrl, idepth, cdepth = None, None, -1, -1
+        for obj, nidx, _cls, _cn in meta['objs']:
+            nm = self._name(nidx)
+            if nm not in ('Instigator', 'Controller'):
+                continue
+            outer = self._u32(obj + self.OUTER_OFF)
+            if not outer:
+                continue
+            off = self._u32(obj + self.PROP_OFF)
+            if not off:
+                continue
+            if nm == 'Instigator' and outer in wh:
+                # 同一名字若在多级父类里都声明，取最靠下的那份（实际生效的是它）
+                if wh[outer] > idepth:
+                    inst, idepth = off, wh[outer]
+            elif nm == 'Controller' and (outer in ph or outer in ch):
+                depth = ph.get(outer, ch.get(outer, -1))
+                if depth > cdepth:
+                    ctrl, cdepth = off, depth
+        self.inst_off, self.ctrl_off = inst, ctrl
+        self.owner_ok = bool(inst and ctrl)
+        if self.owner_ok:
+            log_event(f'owner: Instigator +0x{inst:X}, Controller +0x{ctrl:X} '
+                      f'(want only the player; enemies and teammates are left alone)')
+        else:
+            log_event(f'owner: unresolved (Instigator={inst}, Controller={ctrl}) '
+                      f'- falling back to weapon class names')
+        return self.owner_ok
+
+    def _pawn_is_player(self, pawn):
+        """这个 Pawn 是不是玩家操控的：看它的 Controller 的类名。"""
+        if not pawn:
+            return False
+        v = self._pc_cache.get(pawn)
+        if v is not None:
+            return v
+        v = False
+        if self.ctrl_off:
+            ctrl = self._u32(pawn + self.ctrl_off)
+            if ctrl:
+                ccls = self._u32(ctrl + self.CLS_OFF)
+                cn = self._name(self._u32(ccls + self.NAME_OFF) or 0) if ccls else ''
+                low = cn.split('_')[0].lower()
+                v = low.endswith('pc') or 'playercontroller' in low
+                if v:
+                    log_event(f'pawn 0x{pawn:08X}: controller {cn} -> player')
+        self._pc_cache[pawn] = v
+        return v
+
+    def _owner_sanity(self, pawn):
+        """第一次拿到持有者 Pawn 时验一下：它得真是个 Pawn 类对象。
+
+        2 代的 UProperty 布局和 3 代不同（偏移字段 +0x64 对 +0x54），万一读到的是
+        别的字段，Instigator 就会变成垃圾指针。这里一旦发现不对，立刻关掉归属过滤、
+        退回「按类名排除敌人」的老行为——宁可少补，不能拿错偏移去判归属。
+        """
+        if self._owner_checked:
+            return True
+        self._owner_checked = True
+        cls = self._u32(pawn + self.CLS_OFF) if pawn else 0
+        cn = self._name(self._u32(cls + self.NAME_OFF) or 0) if cls else ''
+        if 'pawn' in cn.lower():
+            return True
+        self.owner_ok = False
+        self._own.clear()              # 之前按错偏移判过的结论一并作废
+        self._pc_cache.clear()
+        log_event(f'owner sanity failed: Instigator 0x{pawn:08X} -> class "{cn}", '
+                  f'player-only filter disabled')
+        return False
+
+    def _player_weapon(self, obj):
+        """这把枪现在是不是在玩家手上（每把只判一次，判定结果缓存）。"""
+        v = self._own.get(obj)
+        if v is not None:
+            return v
+        v = False
+        if self.owner_ok:
+            pawn = self._u32(obj + self.inst_off)
+            if pawn and not self._owner_sanity(pawn):
+                v = True                  # 归属偏移不可信：退回老行为
+            else:
+                v = self._pawn_is_player(pawn)
+        else:
+            v = True                      # 归属字段没解析出来：退回老行为
+        self._own[obj] = v
+        if not v and not self._owner_told:
+            self._owner_told = True
+            log_event(f'skip obj=0x{obj:08X}: not held by the player')
+        return v
+
+    def _usable(self):
+        """真正要动的那几把：玩家的武器，且类名不像敌人/场景道具。"""
+        out = []
+        live = self._live()
+        for obj, cname in live:
+            if not self._player_weapon(obj):
+                continue
+            if self._is_npc_weapon(cname):
+                continue
+            out.append((obj, cname))
+        if not self._usable_logged and live:
+            self._usable_logged = True
+            log_event(f'usable: {len(out)} player weapon(s) of {len(live)} tracked '
+                      f'(owner filter {"on" if self.owner_ok else "off"})')
+        return out
 
     def invalidate(self):
         """作废整份对象缓存。换关卡 / 换局之后，旧地址一律不再使用。"""
@@ -462,6 +653,14 @@ class Gow3Backend(BaseBackend):
         self._last = {}
         self.held = None
         self._cap = {}
+        self._own = {}
+        self._pc_cache = {}
+        self._owner_checked = False
+        self._owner_told = False
+        self._usable_logged = False
+        self._meta = None
+        self.inst_off = self.ctrl_off = None
+        self.owner_ok = False
 
     def _forget(self, obj):
         """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
@@ -469,6 +668,7 @@ class Gow3Backend(BaseBackend):
         self._inst_set.discard(obj)
         self._snap.pop(obj, None)
         self._last.pop(obj, None)
+        self._own.pop(obj, None)
         if hasattr(self, '_spare_max'):
             self._spare_max.pop(obj, None)
 
@@ -650,7 +850,7 @@ class Gow3Backend(BaseBackend):
 
     def rows(self):
         res = []
-        for obj, cname in self._live():
+        for obj, cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -677,7 +877,7 @@ class Gow3Backend(BaseBackend):
 
     def freeze_snapshot(self):
         self._snap = {}
-        for obj, _cname in self._live():
+        for obj, _cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -696,7 +896,7 @@ class Gow3Backend(BaseBackend):
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, _cname in self._live():
+        for obj, _cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -738,9 +938,11 @@ class Gow3Backend(BaseBackend):
         v = self._read_ammo(obj)
         return None if v is None else (v[0], v[2])
 
-    # 敌人/场景武器的类名里会带这些词。不给它们补备弹：它们的弹药是 AI 自己算的，
-    # 被外部塞进一个满值后，AI 重装时的下标计算会崩（2026-12-22 01:16 那次就是
-    # 一个 Locust AR 被写成 306 之后，游戏拿着 obj+0x4AC 往 guest 0xFFFFFFFF 写）。
+    # 敌人/场景武器绝不动（它们的弹药是 AI 自己算的，被外部塞进一个满值后，
+    # AI 重装时的下标计算会崩：2026-12-22 01:16 那次就是一个 Locust AR 被写成
+    # 306 之后，游戏拿着 obj+0x4AC 往 guest 0xFFFFFFFF 写）。
+    # 归属判定已经能精确区分玩家/AI（见 _resolve_owner_fields），这里是第二道保险，
+    # 只在归属字段解析失败时才会真正起作用。
     NPC_HINTS = ('Locust', 'Turret', 'Melee', 'Mortar', 'Boomer', 'Corpser', 'Ticker',
                  'Wretch', 'Kantus', 'Theron', 'Grenadier', 'Drone', 'Brumak', 'Skorge',
                  'RAAM', 'Lambent', 'Reaver', 'Nemacyst', 'Shrieker', 'Serapede',
@@ -753,23 +955,21 @@ class Gow3Backend(BaseBackend):
     def refill(self):
         """补满 = 已用清零 + 备弹补到「这把枪自己的上限」。
 
-        上限直接读游戏的设计字段 `WeaponMaxSpareAmmo`（float），每把枪各不相同，
-        不是写死的常量。读不到设计值（老 build）时退回「同类武器见过的最大备弹」，
-        再不行就什么都不写。写入闸门：已用必须为 0（平静时刻），且只往上抬；
-        敌人/场景武器只清已用、不写备弹（见 NPC_HINTS 的说明）。
+        只处理玩家自己手上的武器（`_usable()` 已经按 Instigator→Controller 判过归属），
+        敌人和队友的枪一发都不碰。上限直接读游戏的设计字段 `WeaponMaxSpareAmmo`（float），
+        每把枪各不相同，不是写死的常量。读不到设计值时退回「同类武器见过的最大备弹」，
+        再不行就什么都不写。写入闸门：已用必须为 0（平静时刻），且只往上抬。
         """
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, cname in self._live():
+        for obj, cname in self._usable():
             pair = self._pair(obj)
             if pair is None:
                 continue
             used, spare = pair
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
                 n += 1
-            if self._is_npc_weapon(cname):
-                continue
             _mag_f, cap_f = self._caps(obj)
             cap = int(round(cap_f)) if cap_f and 0 < cap_f <= 5000 else 0
             if not cap:
@@ -788,7 +988,7 @@ class Gow3Backend(BaseBackend):
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, _cname in self._live():
+        for obj, _cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -798,16 +998,27 @@ class Gow3Backend(BaseBackend):
                 n += 1
         return n
 
+    def _owner_text(self):
+        """界面提示里那句「只管玩家手上的武器」。"""
+        if self.owner_ok:
+            return (f'只管玩家武器（Instigator +0x{self.inst_off:X} → '
+                    f'Controller +0x{self.ctrl_off:X}）',
+                    f'player weapons only (Instigator +0x{self.inst_off:X} → '
+                    f'Controller +0x{self.ctrl_off:X})')
+        return ('归属字段没解析出来，退回按类名排除敌人',
+                'owner fields unresolved — falling back to weapon class names')
+
     def hint(self):
         if not self.gw_cls:
             return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
                       'GearWeapon class not found — still loading, or a different build')
+        own = self._owner_text()
         return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
                   f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x454/+0x458/+0x45C，'
-                  f'每匣 +0x3BC、上限 +0x3C0（运行时读取）',
+                  f'每匣 +0x3BC、上限 +0x3C0（运行时读取）｜{own[0]}',
                   f'GObjects {self.info.get("objects", 0):,} objects · '
                   f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x454/+0x458/+0x45C · '
-                  f'mag +0x3BC, cap +0x3C0 (read at runtime)')
+                  f'mag +0x3BC, cap +0x3C0 (read at runtime) | {own[1]}')
 
 
 class Gow2Backend(Gow3Backend):
@@ -820,8 +1031,8 @@ class Gow2Backend(Gow3Backend):
     exe = 'gow2.exe'
     implemented = True
     has_native = False            # 该作没有可用的原生无限弹药位
-    refill_label = '自动补满\n弹匣补满，手雷这类小数量也补回'
-    refill_label_en = 'Auto refill\nRefills the magazine and small items (grenades)'
+    refill_label = '自动补满\n只补玩家手上的枪，手雷这类小数量也补回'
+    refill_label_en = 'Auto refill\nPlayer weapons only, small items (grenades) included'
     native_label = ('游戏原生无限弹药/备弹\n'
                     '切 0x344 bit31、0x2B0 bit28（GOW2 未验证）')
     native_label_en = ('Native infinite ammo/reserve\n'
@@ -831,6 +1042,7 @@ class Gow2Backend(Gow3Backend):
     GOBJECTS = 0x83158BF4
 
     SUPER_OFF = 60
+    PROP_OFF = 0x64               # 2 代的 UProperty 布局不同（3 代是 +0x54）
 
     USED_OFF = 0x4A4
     SPARE_OFF = 0x4AC
@@ -875,7 +1087,7 @@ class Gow2Backend(Gow3Backend):
 
     def rows(self):
         res = []
-        for obj, cname in self._live():
+        for obj, cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -905,7 +1117,7 @@ class Gow2Backend(Gow3Backend):
 
     def freeze_snapshot(self):
         self._snap = {}
-        for obj, _cname in self._live():
+        for obj, _cname in self._usable():
             v = self._read_ammo(obj)
             if v is not None:
                 self._snap[obj] = (v[0], v[1])
@@ -916,7 +1128,7 @@ class Gow2Backend(Gow3Backend):
         if not self._churn_gate():
             return 0
         n = 0
-        for obj, _cname in self._live():
+        for obj, _cname in self._usable():
             v = self._read_ammo(obj)
             if v is None:
                 continue
@@ -936,12 +1148,13 @@ class Gow2Backend(Gow3Backend):
         if not self.gw_cls:
             return tr('未找到 GearWeapon 类，可能还在读地图／版本不匹配',
                       'GearWeapon class not found — still loading, or a different build')
+        own = self._owner_text()
         return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
                   f'GearWeapon 类 0x{self.gw_cls:X}，弹药 +0x4A4/+0x4AC，'
-                  f'每匣 +0x418、上限 +0x41C（运行时读取）',
+                  f'每匣 +0x418、上限 +0x41C（运行时读取）｜{own[0]}',
                   f'GObjects {self.info.get("objects", 0):,} objects · '
                   f'GearWeapon class 0x{self.gw_cls:X} · ammo +0x4A4/+0x4AC · '
-                  f'mag +0x418, cap +0x41C (read at runtime)')
+                  f'mag +0x418, cap +0x41C (read at runtime) | {own[1]}')
 
 
 class GowjBackend(Gow3Backend):
@@ -974,7 +1187,7 @@ class GowjBackend(Gow3Backend):
     PROP_OFF = 84
     MASK_OFF = 104
     PROP_CLS = ('IntProperty', 'ByteProperty', 'UInt32Property', 'BoolProperty',
-                'FloatProperty')
+                'FloatProperty', 'ObjectProperty')
     NUM_FIELDS = ('AmmoUsedCount', 'SpareAmmoCount', 'MagazineSize', 'CriticalAmmoCount',
                   'RemainingMags', 'Mags')
     FLOAT_FIELDS = ('WeaponMaxSpareAmmo', 'WeaponMagSize')
@@ -997,40 +1210,14 @@ class GowjBackend(Gow3Backend):
 
     # ---------------- 属性表解析 ----------------
     def _resolve_fields(self):
-        data = self._u32(self.GOBJECTS)
-        count = self._u32(self.GOBJECTS + 4) or 0
-        if not data or not (0 < count < 800000):
+        meta = self._meta_scan()          # 与归属解析共用同一次遍历
+        if not meta:
             return False
-        raw = self.proc.read(self.GUEST + data, count * 4)
-        if not raw or len(raw) != count * 4:
-            return False
-        ptrs = [int.from_bytes(raw[i:i + 4], 'big') for i in range(0, len(raw), 4)]
-
-        clsname = {}
-        objs = []
-        for obj in ptrs:
-            if self.cancel:
-                return False
-            if not obj:
-                continue
-            head = self._rd(obj + self.NAME_OFF, 12)
-            if not head or len(head) != 12:
-                continue
-            nidx = int.from_bytes(head[0:4], 'big')
-            cls = int.from_bytes(head[8:12], 'big')
-            if not cls:
-                continue
-            cn = clsname.get(cls)
-            if cn is None:
-                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
-                clsname[cls] = cn
-            objs.append((obj, nidx, cls, cn))
+        objs = meta['objs']
 
         # 武器类谱系：super 链能走到 GearWeapon 的那些类
         hier = {self.gw_cls}
-        for obj, _nidx, _cls, cn in objs:
-            if cn != 'Class':
-                continue
+        for obj in meta['classes'].values():
             c = obj
             for _ in range(12):
                 if c == self.gw_cls:
@@ -1041,11 +1228,9 @@ class GowjBackend(Gow3Backend):
                 c = self._u32(c + self.SUPER_OFF)
 
         found = {}
-        for obj, nidx, _cls, cn in objs:
+        for obj, nidx, _cls, _cn in objs:
             if self.cancel:
                 return False
-            if cn not in self.PROP_CLS:
-                continue
             nm = self._name(nidx)
             if nm not in self.NUM_FIELDS and nm not in self.BOOL_FIELDS \
                     and nm not in self.FLOAT_FIELDS:
@@ -1100,7 +1285,10 @@ class GowjBackend(Gow3Backend):
         return True
 
     def _after_connect(self):
-        self.gw_cls = self._find_class('GearWeapon')
+        meta = self._meta_scan()
+        if not meta:
+            return False
+        self.gw_cls = meta['classes'].get('GearWeapon')
         if not self.gw_cls:
             self._note_zh = '没找到 GearWeapon 类（可能还在读地图）'
             self._note_en = 'GearWeapon class not found (the level may still be loading)'
@@ -1111,11 +1299,13 @@ class GowjBackend(Gow3Backend):
         if not self._resolve_fields():
             self.fail(self._note_zh or '弹药字段识别失败', self._note_en or 'Ammo fields not resolved')
             return False
+        self._resolve_owner_fields()
         count = self._u32(self.GOBJECTS + 4) or 0
         self.info = dict(objects=count, gearweapon=self.gw_cls)
         # 属性表里真有这个位才让按钮生效（万一换个版本没有，按钮点了也只是空转）
         self.has_native = self.flag_off is not None
         self.invalidate()
+        self._meta = None
         return 0 < count < 800000
 
     def set_native_flag(self, on):
@@ -1158,10 +1348,11 @@ class GowjBackend(Gow3Backend):
         if not self.gw_cls:
             return tr(f'未连接：{self._note_zh or "等待 gowj.exe"}',
                       f'Not connected: {self._note_en or "waiting for gowj.exe"}')
+        own = self._owner_text()
         return tr(f'GObjects {self.info.get("objects", 0):,} 个对象，'
-                  f'GearWeapon 类 0x{self.gw_cls:X}｜{self._note_zh}',
+                  f'GearWeapon 类 0x{self.gw_cls:X}｜{self._note_zh}｜{own[0]}',
                   f'GObjects {self.info.get("objects", 0):,} objects · '
-                  f'GearWeapon class 0x{self.gw_cls:X} | {self._note_en}')
+                  f'GearWeapon class 0x{self.gw_cls:X} | {self._note_en} | {own[1]}')
 
 
 class PlaceholderBackend(BaseBackend):
@@ -1603,17 +1794,18 @@ class GamePanel(QWidget):
             return
         self._last_rows = rows
         if not rows:
-            self.lbl_weapons.setText(tr('没找到武器对象', 'No weapon objects found'))
+            self.lbl_weapons.setText(tr('没找到玩家手上的武器（先进关卡、手上拿把枪）',
+                                        'No player-held weapon yet — get in-game and hold a gun'))
             return
         held = rows[0]                      # 已按「已用发数」降序，第一行就是手上那把
         _addr, name, used, mag, left, spare, native = held
         if LANG == 'zh':
-            text = (f'已接管 <b>{len(rows)}</b> 把武器　｜　手持 <b>{name}</b>：'
+            text = (f'只管玩家手上 <b>{len(rows)}</b> 把　｜　手持 <b>{name}</b>：'
                     f'弹匣 <b>{left}/{mag}</b>　备弹 <b>{spare}</b>　合计 <b>{left + spare}</b>')
             if self.chk_native is not None:
                 text += f'　原生标志 {"开" if native else "关"}'
         else:
-            text = (f'<b>{len(rows)}</b> weapons tracked　|　holding <b>{name}</b>: '
+            text = (f'<b>{len(rows)}</b> player weapon(s) tracked　|　holding <b>{name}</b>: '
                     f'mag <b>{left}/{mag}</b>　reserve <b>{spare}</b>　total <b>{left + spare}</b>')
             if self.chk_native is not None:
                 text += f'　native flag {"on" if native else "off"}'
