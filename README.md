@@ -63,6 +63,11 @@ Not affiliated with COGBox or Xbox Game Studios.
 3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值；补满就是把“已用”清零、
    备弹补到这把枪的 `WeaponMaxSpareAmmo` 设计值（每把枪不同）。
 
+武器实例是在连接时扫一次缓存起来的。**捡起新枪**时游戏会新建对象，它不在缓存里，
+所以开启作弊时会做增量补扫：每 150 ms 只扫对象表的一小段（表尾 + 游标各一段，约 35 ms），
+新刷出来的枪通常一轮就抓到，表中间复用的槽位最多绕一圈（十几秒）。
+这样既不用整表重扫（十几万个对象要 1 秒多，会卡），也不会漏掉刚捡的武器。
+
 顺带解释一个常被踩的坑：HUD 上那个数字在内存里**并不存在**，它是
 `(弹匣容量 − 已用) + 备弹` 算出来的。所以按屏幕上的数字去扫描永远扫不到，
 最多扫到显卡驱动里的计数器——这也是本项目一开始放弃数值扫描的原因。
@@ -208,6 +213,12 @@ graph the same way the engine does:
 3. Read and write those fields directly: freezing keeps writing the baseline
    "rounds used" back; refilling zeroes "used" and tops the reserve to the weapon's
    own `WeaponMaxSpareAmmo` design value (each weapon differs).
+
+Weapon instances are scanned once at connect time and cached. A **newly picked-up weapon**
+is a brand-new object, so it would not be in that cache — while a cheat is on, the trainer
+sweeps the object table incrementally: ~35 ms every 150 ms, covering the table tail plus a
+moving window. Freshly spawned weapons are usually picked up within one tick; a recycled
+slot in the middle of the table can take one full lap (a dozen seconds or so).
 
 Worth knowing: the number on the HUD is **not stored anywhere** — it is
 `(magazine size − used) + reserve`. That is why scanning for it never works; the

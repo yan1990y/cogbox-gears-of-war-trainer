@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r14'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-22 r15'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -219,6 +219,7 @@ class BaseBackend:
     exe = ''
     implemented = False
     has_native = True
+    cheat_active = False        # 有作弊开关开着时才做增量补扫，平时不扫
     native_label = ''
     native_label_en = ''
     # 「自动补满」按钮的说明文字，各作按自己能做到的事改
@@ -356,6 +357,12 @@ class Gow3Backend(BaseBackend):
         self._objcount_ts = 0.0
         self._quiet_until = 0.0     # 对象数突变后的静默期：这期间只读不写
         self._cap = {}              # 类名 -> 见过的最大备弹（= 补满的目标值）
+        self._inst_set = set()      # 已收进 _inst 的对象地址，增量补扫时用来去重
+        self._sweep_i = 0           # 增量补扫的游标（对象表下标）
+        self._sweep_ts = 0.0
+        self._ptrs = None           # 缓存的对象指针表（补扫用，项数变了才重读）
+        self._ptrs_n = 0
+        self._ptrs_ts = 0.0
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -438,6 +445,9 @@ class Gow3Backend(BaseBackend):
     def invalidate(self):
         """作废整份对象缓存。换关卡 / 换局之后，旧地址一律不再使用。"""
         self._inst = []
+        self._inst_set = set()
+        self._sweep_i = 0
+        self._ptrs = None
         self._inst_ts = 0.0
         self._scan_try = 0.0        # 允许下一轮立刻重扫，别被重扫冷却挡住
         self.cancel = False
@@ -456,6 +466,7 @@ class Gow3Backend(BaseBackend):
     def _forget(self, obj):
         """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
         self._inst = [it for it in self._inst if it[0] != obj]
+        self._inst_set.discard(obj)
         self._snap.pop(obj, None)
         self._last.pop(obj, None)
         if hasattr(self, '_spare_max'):
@@ -479,7 +490,10 @@ class Gow3Backend(BaseBackend):
         有了这个，就不再需要另设一套「读失败的次数超过阈值才判定失效」的轮询启发式：
         每次要用之前都验一次类，验不过就是失效，确定性的。
         逐个剔除：扔一把枪只丢一条。整批失效（换关卡）：作废缓存，下一轮自动重扫。
+        新捡的枪靠 _sweep() 增量收进来，不用整表重扫。
         """
+        if getattr(self, 'cheat_active', False):
+            self._sweep()
         inst = self._instances()
         if not inst:
             return []
@@ -508,12 +522,53 @@ class Gow3Backend(BaseBackend):
             return None, 0
         return [int.from_bytes(raw[i:i + 4], 'big') for i in range(0, len(raw), 4)], count
 
-    def _instances(self, force=False):
-        """连接时扫描一次，之后一直复用；只有手动重扫或连接失效才重新遍历。
+    def _cls_is_weapon(self, cls):
+        """这个 UClass 指针是不是武器类（子类也算）。3 代：super 链能走到 GearWeapon。"""
+        c = cls
+        for _ in range(10):
+            if c == self.gw_cls:
+                return True
+            if not c:
+                return False
+            c = self._u32(c + self.SUPER_OFF)
+        return False
 
-        每个对象只发 1 次读（一次取回 name 索引 + class 指针）；
-        「这个 class 是不是武器类」按 class 指针缓存，类的复用率极高，几乎零额外开销。
+    def _weapon_cls(self, cls):
+        """类指针 -> 武器类名；不是武器类返回 ''。结果按类缓存，类复用率极高。"""
+        cache = self._cls_cache
+        v = cache.get(cls)
+        if v is not None:
+            return v
+        v = ''
+        cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
+        if cn.startswith('GearWeap') and cn not in ('GearWeapon', 'GearWeaponPawn') \
+                and 'PickupFactory' not in cn and self._cls_is_weapon(cls):
+            v = cn
+        cache[cls] = v
+        return v
+
+    def _scan_obj(self, obj):
+        """单个 UObject 指针 -> (obj, 类名, 类指针)；不是武器实例返回 None。
+
+        每个对象只发 1 次读（一次取回名字索引 + 类指针），全量扫和增量扫共用。
         """
+        if not obj:
+            return None
+        head = self._rd(obj + self.NAME_OFF, 12)
+        if not head or len(head) != 12:
+            return None
+        cls = int.from_bytes(head[8:12], 'big')
+        if not cls:
+            return None
+        cname = self._weapon_cls(cls)
+        if not cname:
+            return None
+        if self._name(int.from_bytes(head[0:4], 'big')).startswith('Default__'):
+            return None
+        return obj, cname, cls
+
+    def _instances(self, force=False):
+        """连接时全量扫一次，之后一直复用；只有连接失效/整批失效才重新遍历。"""
         if self._inst and not force:
             return self._inst
         now = time.time()
@@ -523,43 +578,63 @@ class Gow3Backend(BaseBackend):
         ptrs, _count = self._obj_table()
         if not ptrs:
             return self._inst
-        cache = self._cls_cache
         out = []
-        for i, obj in enumerate(ptrs):
+        for obj in ptrs:
             if self.cancel:      # 取消连接 / 关窗口：放弃这次扫描
                 return self._inst
-            if not obj:
-                continue
-            head = self._rd(obj + self.NAME_OFF, 12)
-            if not head or len(head) != 12:
-                continue
-            cls = int.from_bytes(head[8:12], 'big')
-            if not cls:
-                continue
-            cname = cache.get(cls)
-            if cname is None:
-                cname = ''
-                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
-                if cn.startswith('GearWeap'):
-                    c = cls
-                    for _ in range(10):
-                        if c == self.gw_cls:
-                            cname = cn
-                            break
-                        if not c:
-                            break
-                        c = self._u32(c + self.SUPER_OFF)
-                cache[cls] = cname or ''
-            if not cname:
-                continue
-            name_idx = int.from_bytes(head[0:4], 'big')
-            if self._name(name_idx).startswith('Default__'):
-                continue
-            out.append((obj, cname, cls))
+            it = self._scan_obj(obj)
+            if it:
+                out.append(it)
         if out:
             self._inst = out
+            self._inst_set = {it[0] for it in out}
             self._inst_ts = time.time()
         return out or self._inst
+
+    SWEEP_STEP = 1200            # 每轮沿游标扫多少个对象
+    SWEEP_TAIL = 600             # 每轮顺便看表尾多少项（新生成的对象通常追加在末尾）
+
+    def _sweep(self):
+        """增量发现「新出现的」武器实例。
+
+        捡起一把新枪时游戏会新建 GearWeapon 对象，它不在连接时扫出来的那份缓存里，
+        所以以前只有换关卡才会重扫、新捡的枪永远补不到。全量重扫十几万对象要 1 秒多，
+        动不动就卡；这里每次只扫一小段（表尾一段 + 游标一段，约 30ms），
+        表尾负责立刻抓到刚刷出来的枪，游标负责一轮轮兜底。
+        只有开了作弊开关才跑，平时完全不扫。
+        """
+        if not self._inst or not self.proc:
+            return 0
+        now = time.time()
+        if now - self._sweep_ts < 0.15:
+            return 0
+        self._sweep_ts = now
+        # 对象表本身不便宜（十几万项），只在项数变了或超过 2 秒才重读
+        count = self._u32(self.GOBJECTS + 4) or 0
+        if self._ptrs is None or count != self._ptrs_n or now - self._ptrs_ts > 2.0:
+            ptrs, _count = self._obj_table()
+            if not ptrs:
+                return 0
+            self._ptrs, self._ptrs_n, self._ptrs_ts = ptrs, len(ptrs), now
+        else:
+            ptrs = self._ptrs
+        n = len(ptrs)
+        start = self._sweep_i % n
+        seg = ptrs[max(0, n - self.SWEEP_TAIL):]
+        seg = seg + ptrs[start:start + self.SWEEP_STEP]
+        added = 0
+        for obj in seg:
+            if not obj or obj in self._inst_set:
+                continue
+            it = self._scan_obj(obj)
+            if it:
+                self._inst.append(it)
+                self._inst_set.add(obj)
+                added += 1
+        self._sweep_i = (start + self.SWEEP_STEP) % n
+        if added:
+            log_event(f'sweep: +{added} weapon object(s)')
+        return added
 
     def _read_ammo(self, obj):
         raw = self._rd(obj + self.USED_OFF, 12)
@@ -760,50 +835,13 @@ class Gow2Backend(Gow3Backend):
         self._spare_max = {}
         self._name_max = {}
 
-    def _instances(self, force=False):
-        """按「类是 GearWeap* 的 UClass」判定实例，比顺着 super 链走更稳。"""
-        if self._inst and not force:
-            return self._inst
-        now = time.time()
-        if not force and now - self._scan_try < 4.0:
-            return self._inst          # 刚扫过还没结果，先别每 150ms 又扫一遍
-        self._scan_try = now
-        ptrs, _count = self._obj_table()
-        if not ptrs:
-            return self._inst
-        cache = self._cls_cache
-        out = []
-        for obj in ptrs:
-            if self.cancel:
-                return self._inst
-            if not obj:
-                continue
-            head = self._rd(obj + self.NAME_OFF, 12)
-            if not head or len(head) != 12:
-                continue
-            cls = int.from_bytes(head[8:12], 'big')
-            if not cls:
-                continue
-            cname = cache.get(cls)
-            if cname is None:
-                cname = ''
-                cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
-                if cn.startswith('GearWeap'):
-                    cc = self._u32(cls + self.CLS_OFF)
-                    if cc and self._name(self._u32(cc + self.NAME_OFF) or 0) == 'Class':
-                        cname = cn
-                cache[cls] = cname
-            if not cname:
-                continue
-            if 'PickupFactory' in cname or cname in ('GearWeapon', 'GearWeaponPawn'):
-                continue
-            if self._name(int.from_bytes(head[0:4], 'big')).startswith('Default__'):
-                continue
-            out.append((obj, cname, cls))
-        if out:
-            self._inst = out
-            self._inst_ts = time.time()
-        return out or self._inst
+    def _cls_is_weapon(self, cls):
+        """2 代：类指针的「类」得是 Class，说明它本身是个 UClass。
+
+        （2 代绕 super 链不稳，用这个判据更可靠；两代共用的 _scan_obj/_sweep 都调它。）
+        """
+        cc = self._u32(cls + self.CLS_OFF)
+        return bool(cc) and self._name(self._u32(cc + self.NAME_OFF) or 0) == 'Class'
 
     def _read_ammo(self, obj):
         raw = self._rd(obj + self.USED_OFF, 16)
@@ -1221,6 +1259,8 @@ class Worker(QThread):
                         continue
                 try:
                     if b.implemented:
+                        # 有开关开着才做增量补扫（捡到新枪要能被发现），平时完全不扫
+                        b.cheat_active = bool(self.freeze or self.refill)
                         # 只有开关打开时才做周期性写回，平时一秒钟一个周期也够用
                         if self.freeze:
                             b.freeze_apply()
