@@ -36,7 +36,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-21 r5'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-21 r6'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -220,6 +220,9 @@ class BaseBackend:
     has_native = True
     native_label = ''
     native_label_en = ''
+    # 「自动补满」按钮的说明文字，各作按自己能做到的事改
+    refill_label = '自动补满\n弹匣归零已用、备弹推回满值'
+    refill_label_en = 'Auto refill\nZeroes rounds used, tops the reserve up'
 
     def __init__(self):
         self.proc = None
@@ -672,6 +675,8 @@ class Gow2Backend(Gow3Backend):
     exe = 'gow2.exe'
     implemented = True
     has_native = False            # 该作没有可用的原生无限弹药位
+    refill_label = '自动补满\n每次开火后把弹匣补满（不碰备弹字段）'
+    refill_label_en = 'Auto refill\nRefills the magazine after each shot (reserve untouched)'
     native_label = ('游戏原生无限弹药/备弹\n'
                     '切 0x344 bit31、0x2B0 bit28（GOW2 未验证）')
     native_label_en = ('Native infinite ammo/reserve\n'
@@ -798,6 +803,16 @@ class Gow2Backend(Gow3Backend):
         return n
 
     def refill(self):
+        """GOW2 只在弹匣层补满，绝不写备弹字段（+0x4AC）。
+
+        22:26 那次崩溃已经把话说清楚了：换关卡瞬间把旧备弹写回去，3 毫秒后
+        游戏在 sub_8234F700 里拿空指针往 +7 写，转储里 r12 正好是 obj+0x4AC，
+        内存里躺着我们写进去的 0x12C。
+        而且这里的备弹是派生量：「备弹 = 弹匣数(+0x4B0) × 每匣容量」，
+        单独改一头，另一头就不成立，游戏拿它算下标必然越界。
+        好在这不影响「无限」：已用数恒为 0，弹匣永远满，就不会触发换弹，
+        备弹也就不会被消耗 —— 备弹保持原样，等于恒定。
+        """
         if not self._churn_gate():
             return 0
         n = 0
@@ -805,11 +820,8 @@ class Gow2Backend(Gow3Backend):
             v = self._read_ammo(obj)
             if v is None:
                 continue
-            used, spare, _mags = v
+            used = v[0]
             if used and self._w32(obj, self.USED_OFF, 0, 'refill'):
-                n += 1
-            top = self._spare_max.get(obj, spare)
-            if spare < top and self._w32(obj, self.SPARE_OFF, top, 'refill'):
                 n += 1
         return n
 
@@ -1326,8 +1338,7 @@ class GamePanel(QWidget):
                               'Ammo (click to toggle — green = on, red = off)'))
         self.chk_freeze.setText(tr('无限子弹\n数值冻结在开启这一刻',
                                    'Infinite ammo\nFreezes the count when you switch it on'))
-        self.chk_refill.setText(tr('自动补满\n弹匣归零已用、备弹推回满值',
-                                   'Auto refill\nZeroes rounds used, tops the reserve up'))
+        self.chk_refill.setText(tr(self.backend.refill_label, self.backend.refill_label_en))
         if self.chk_native is not None:
             self.chk_native.setText(self.backend.native_text())
         self._refresh_connect()
