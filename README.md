@@ -15,23 +15,25 @@ Not affiliated with COGBox or Xbox Game Studios.
 ### 这是什么
 
 给 **COGBox / rexglue** 移植版《战争机器》做的一个小工具，单文件 PyQt6 界面，在 Windows 上跑。
-它只做一件事：**改弹药**——无限子弹、自动补满（枪械补到满弹上限、手雷补到 4 颗），以及在游戏本身支持的作品上打开原生的“无限备弹”标志位。
+它只做一件事：**改弹药**——点开那个开关，玩家手上的枪就一直满着（已用发数每 150 ms 清零、
+备弹推到这把枪自己的设计上限、手雷补到 4 颗）；游戏本身支持的作品还能顺手打开原生的“无限备弹”标志位。
 
 不碰血量、坐标、伤害，也不打代码补丁；读的是模拟器映射进游戏进程的 Xbox 360 guest 内存。
 所有内存读写都在后台线程里做，界面不会因为扫描二十万个对象而卡住。
 
 > 仅支持单机模式，不支持合作模式，也不要在联机对局里使用。
 
-![GearsTrainer 界面：左侧三作列表，中间作弊开关（红=关，开时变绿），右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
+![GearsTrainer 界面：左侧三作列表，中间是作弊开关（红=关，开时变绿）——上一个是无限子弹，游戏本身有原生位时下面多一个「原生无限备弹」；右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
 
 ### 功能
 
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
-| 无限子弹（冻结开启这一刻的数值） | ✅ | ✅ | ✅ |
-| 自动补满：枪械补到满弹上限 | ✅ | ✅ | ✅ |
-| 自动补满：手雷补到 4 颗 | ✅ | ✅ | ✅ |
+| 无限子弹：已用清零 + 备弹补到该枪上限（手雷补到 4 颗） | ✅ | ✅ | ✅ |
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+
+> 以前的「数值冻结」按钮已经删掉：补满本身就在做同一件事而且更彻底（冻结只是把“已用”钉在
+> 基准值，补满还会把备弹推到上限），留两个按钮只会让人以为要开两个。
 
 「补满」不是补一个弹匣，而是补到**这把枪自己的设计上限**：直接读 `GearWeapon` 上的
 `WeaponMaxSpareAmmo`（float）和 `WeaponMagSize`（float），每把枪都不一样。实测：
@@ -41,13 +43,14 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 审判：Lancer 360（60）、手枪 72（12）、霰弹 31（8）、手雷 3；偏移不写死，连接时从属性表解析
   （实测 `+0x424` / `+0x420`）
 
-除了三个作弊开关，界面本身还有这些行为：
+除了那个作弊开关，界面本身还有这些行为：
 
-- **只动玩家自己手上的武器**：靠 `GearWeapon.Instigator → Pawn.Controller` 判归属，
+- **只动玩家自己手上的武器**：先看 `PlayerController.Pawn.Weapon`（手上那把，最权威），
+  其余随身武器用 `GearWeapon.Instigator → Pawn.Controller` 判归属，
   控制器是 `PlayerController` 才算玩家的；敌人的枪、队友（AI 队友）的枪、场景里的无主枪一个字节都不碰。
-  这两个偏移同样不写死，连接时从属性表里按名字解析；万一读出来不像个 `Pawn`，立刻放弃过滤、
+  这些偏移同样不写死，连接时从属性表里按名字解析；万一读出来不像个 `Pawn`，立刻放弃过滤、
   退回「按类名排除敌人」的老办法，绝不用错偏移去写。
-- 连接时扫一次武器实例并缓存，平时每轮只读十几个对象的几十字节。
+- 连接时扫一次武器实例并缓存，平时每拍只读两个指针（`Controller.Pawn` → `Pawn.Weapon`）拿到手上那把。
 - 每轮写前先验类指针（地址被别的对象复用了就跳过这一条），并在对象总数突变（换关卡／读档）时静默 2.5 秒不写。
 - 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
 - 连上游戏就锁住左侧作品切换，避免两个面板同时往同一个进程写内存。
@@ -64,13 +67,13 @@ Not affiliated with COGBox or Xbox Game Studios.
 1. 找到 `gow2.exe` / `gow3.exe` / `gowj.exe` 并打开进程（和游戏同级权限即可，普通启动一般不拦）。
 2. 遍历 `UObject` 表，顺着 `UProperty` 的属性元数据（`+84` 偏移、`+104` bool 掩码）
    解析出 `GearWeapon` 类谱系上的弹药字段。
-3. 直接读写这些字段：冻结就是把“已用发数”一直写回基准值；补满就是把“已用”清零、
-   备弹补到这把枪的 `WeaponMaxSpareAmmo` 设计值（每把枪不同）。
+3. 直接读写这些字段：把“已用发数”清零（一开枪就在 150 ms 内按回去），
+   把备弹补到这把枪的 `WeaponMaxSpareAmmo` 设计值（每把枪不同）。
 
-武器实例是在连接时扫一次缓存起来的。**捡起新枪**时游戏会新建对象，它不在缓存里，
-所以开启作弊时会做增量补扫：每 150 ms 只扫对象表的一小段（表尾 + 游标各一段，约 35 ms），
-新刷出来的枪通常一轮就抓到，表中间复用的槽位最多绕一圈（十几秒）。
-这样既不用整表重扫（十几万个对象要 1 秒多，会卡），也不会漏掉刚捡的武器。
+武器实例在连接时扫一次并缓存，之后**手上那把**不用扫：直接读
+`PlayerController.Pawn`（`+0x1BC`）→ `Pawn.Weapon`（`+0x38C`），两个指针就知道现在拿的是什么，
+捡枪后一拍（150 ms）就补上。另外每 10 秒才在后台扫对象表的一小段兜底，
+用来兜住“没经过手”就出现在世界里的武器；整表重扫（十几万个对象、要 1 秒多）只在连接和换关卡时做。
 
 顺带解释一个常被踩的坑：HUD 上那个数字在内存里**并不存在**，它是
 `(弹匣容量 − 已用) + 备弹` 算出来的。所以按屏幕上的数字去扫描永远扫不到，
@@ -167,9 +170,10 @@ MIT，详见 [LICENSE](LICENSE)。
 ### What it is
 
 A small tool for the **COGBox / rexglue** PC builds of Gears of War. Single-file
-PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — infinite ammo,
-auto refill (guns back to their full reserve, grenades back to 4), and the game's
-own "infinite spare ammo" flag where the game has one.
+PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — one switch keeps the
+player's guns topped up (rounds-used zeroed every 150 ms, reserve pushed to that weapon's own
+design cap, grenades back to 4), plus the game's own "infinite spare ammo" flag where the game
+has one.
 
 No health, no position, no damage, no code patching. It reads the Xbox 360 guest
 memory the emulator maps into the game process. All memory work happens on a
@@ -177,16 +181,18 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 
 > **Single-player only — co-op is not supported.** Do not use it online.
 
-![GearsTrainer UI: game list on the left, cheat switches in the middle (red = off, green = on), connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
+![GearsTrainer UI: game list on the left, the cheat switch in the middle (red = off, green = on) — infinite ammo on top, plus a "native infinite reserve flag" where the game has such a bit; connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
 
 ### Features
 
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
-| Infinite ammo (freeze the count) | ✅ | ✅ | ✅ |
-| Auto refill: guns up to their full reserve | ✅ | ✅ | ✅ |
-| Auto refill: grenades back to 4 | ✅ | ✅ | ✅ |
+| Infinite ammo: zero rounds-used + reserve up to the weapon's cap (grenades to 4) | ✅ | ✅ | ✅ |
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
+
+> The old "freeze the count" switch is gone on purpose: refill already does the same thing and
+> goes further (freeze only pins "rounds used" to a baseline, refill also pushes the reserve to
+> the cap). Two buttons just made people think both had to be on.
 
 "Refill" does not mean one magazine — it fills to **the weapon's own design cap**,
 read straight from `WeaponMaxSpareAmmo` (float) and `WeaponMagSize` (float).
@@ -199,16 +205,17 @@ Measured:
   hardcoded — resolved from its property table (`+0x424` / `+0x420` measured). If the
   field is missing, it falls back to the largest reserve seen since connecting.
 
-Beyond the three switches:
+Beyond that single switch:
 
-- **Player-held weapons only.** Ownership is decided by `GearWeapon.Instigator → Pawn.Controller`:
-  only a pawn driven by a `PlayerController` counts. Enemy guns, AI squadmate guns and
-  loose level weapons are never touched — not one byte. Both offsets are resolved from the
-  property table by name at connect time; if what comes back doesn't look like a `Pawn`,
-  the filter is dropped immediately and it falls back to excluding enemies by class name,
-  so a wrong offset can never be used to write.
-- Weapon instances are scanned once on connect and cached; steady state reads a
-  few dozen bytes from a dozen objects.
+- **Player-held weapons only.** The weapon in hand comes straight from
+  `PlayerController.Pawn.Weapon`; everything else carried is decided by
+  `GearWeapon.Instigator → Pawn.Controller`: only a pawn driven by a `PlayerController` counts.
+  Enemy guns, AI squadmate guns and loose level weapons are never touched — not one byte. All
+  offsets are resolved from the property table by name at connect time; if what comes back
+  doesn't look like a `Pawn`, the filter is dropped immediately and it falls back to excluding
+  enemies by class name, so a wrong offset can never be used to write.
+- Weapon instances are scanned once on connect and cached; steady state is two pointers
+  (`Controller.Pawn` → `Pawn.Weapon`) for the weapon in hand.
 - Every write is gated by a class-pointer check (a reused address is skipped) and
   all writes pause for 2.5 s when the object count jumps (level change, reload).
 - If the game rebuilds the objects it notices and rescans, and says so in the log.
@@ -230,15 +237,15 @@ graph the same way the engine does:
    the game — normally a plain launch works).
 2. Walk the `UObject` table and follow `UProperty` metadata (`+84` offset,
    `+104` bool mask) to resolve the ammo fields on the `GearWeapon` hierarchy.
-3. Read and write those fields directly: freezing keeps writing the baseline
-   "rounds used" back; refilling zeroes "used" and tops the reserve to the weapon's
-   own `WeaponMaxSpareAmmo` design value (each weapon differs).
+3. Read and write those fields directly: zero "rounds used" (it gets pushed back within 150 ms
+   of a shot) and top the reserve to the weapon's own `WeaponMaxSpareAmmo` design value.
 
-Weapon instances are scanned once at connect time and cached. A **newly picked-up weapon**
-is a brand-new object, so it would not be in that cache — while a cheat is on, the trainer
-sweeps the object table incrementally: ~35 ms every 150 ms, covering the table tail plus a
-moving window. Freshly spawned weapons are usually picked up within one tick; a recycled
-slot in the middle of the table can take one full lap (a dozen seconds or so).
+Weapon instances are scanned once at connect time and cached, but **the weapon in hand needs no
+scan at all**: `PlayerController.Pawn` (`+0x1BC`) → `Pawn.Weapon` (`+0x38C`) is two pointers, so a
+picked-up gun is refilled one tick (150 ms) later. A small sweep of the object table still runs in
+the background every 10 s as a safety net for weapons that appear without passing through your
+hands; the full table walk (a couple hundred thousand objects, over a second) only happens on
+connect and on a level change.
 
 Worth knowing: the number on the HUD is **not stored anywhere** — it is
 `(magazine size − used) + reserve`. That is why scanning for it never works; the
@@ -317,15 +324,15 @@ working directory set to the folder that holds it.
 1. Start the game, get into a level.
 2. Open the trainer, pick the game on the left, click **Connect** (the first scan
    takes a few seconds; click the button again to cancel).
-3. Toggle **Infinite ammo** / **Auto refill**: green = on, red = off. GOW3 and
-   Judgment also have a native-flag button.
+3. Toggle **Infinite ammo**: green = on, red = off. GOW3 and Judgment also have a
+   native-flag button.
 
 ### Limits
 
 - **Single-player only — co-op is not supported.**
 - Slot addresses are build-specific; a different TU or port needs new ones.
-- GOW2 has no usable native infinite-ammo bit — only the two external switches.
-  The game simply has no such property.
+- GOW2 has no usable native infinite-ammo bit — only the external switch. The game
+  simply has no such property.
 - Reserve caps are read from the game's own `WeaponMaxSpareAmmo` (each weapon
   differs). If that field is unreadable on some other build, the trainer falls back
   to the largest reserve seen since connecting, and writes nothing if it has none.

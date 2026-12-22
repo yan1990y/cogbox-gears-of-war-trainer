@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-22 r19'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-23 r24'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -223,8 +223,11 @@ class BaseBackend:
     native_label = ''
     native_label_en = ''
     # 「自动补满」按钮的说明文字，各作按自己能做到的事改
-    refill_label = '自动补满\n只补玩家手上的枪：弹匣归零已用、备弹推到上限'
-    refill_label_en = 'Auto refill\nPlayer weapons only: zeroes rounds used, tops the reserve up'
+    # 唯一的作弊开关（点一下绿=开、再点红=关）。数值冻结那套已经去掉：
+    # 补满本身每 150ms 把「已用发数」清零、备弹推到上限，效果就是一直满，
+    # 冻结只是同一件事的一半，留着反而让人以为要开两个。
+    refill_label = '无限子弹\n只补玩家手上的枪：弹匣归零已用、备弹推到上限'
+    refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up'
 
     def __init__(self):
         self.proc = None
@@ -376,8 +379,14 @@ class Gow3Backend(BaseBackend):
         self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
         self.pawn_cls = None        # Pawn 类指针（校验归属用）
         self._owner_told = False    # 归属不明只记一次日志，别刷屏
-        self._usable_logged = False  # 每次连接只在日志里报一次「接管了几把玩家武器」
+        self._usable_sig = None      # 「接管了哪几把」一变就记一行日志（也用来排查漏补）
         self._meta = None           # 连接时那一次对象表遍历的结果（属性表 + 类名表）
+        # 「现在手上拿的是哪把」——直接读 PlayerController.Pawn.Weapon，
+        # 不用等游标扫过整个对象表，捡枪后一拍（150ms）就能补
+        self.weapon_off = None      # Pawn.Weapon
+        self.pawn_off = None        # Controller.Pawn
+        self._my_ctrl = None        # 玩家自己的 Controller
+        self._my_pawn = None        # 玩家自己的 Pawn
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -529,9 +538,10 @@ class Gow3Backend(BaseBackend):
         ph = self._hier(pawn_cls) if pawn_cls else {}
         ch = self._hier(ctrl_cls) if ctrl_cls else {}
         inst, ctrl, idepth, cdepth = None, None, -1, -1
+        wpn, wdepth, pwn, pdepth = None, -1, None, -1
         for obj, nidx, _cls, _cn in meta['objs']:
             nm = self._name(nidx)
-            if nm not in ('Instigator', 'Controller'):
+            if nm not in ('Instigator', 'Controller', 'Weapon', 'Pawn'):
                 continue
             outer = self._u32(obj + self.OUTER_OFF)
             if not outer:
@@ -547,11 +557,22 @@ class Gow3Backend(BaseBackend):
                 depth = ph.get(outer, ch.get(outer, -1))
                 if depth > cdepth:
                     ctrl, cdepth = off, depth
+            elif nm == 'Weapon' and outer in ph:
+                # Pawn.Weapon：现在手上拿的那把（比 Instigator 更准，捡枪会立刻跟着变）
+                if ph[outer] > wdepth:
+                    wpn, wdepth = off, ph[outer]
+            elif nm == 'Pawn' and outer in ch:
+                # Controller.Pawn：玩家的 Controller → 玩家的 Pawn
+                if ch[outer] > pdepth:
+                    pwn, pdepth = off, ch[outer]
         self.inst_off, self.ctrl_off = inst, ctrl
+        self.weapon_off, self.pawn_off = wpn, pwn
         self.pawn_cls = pawn_cls          # 校验归属时用：持有者得真是 Pawn 的子类
         self.owner_ok = bool(inst and ctrl)
         if self.owner_ok:
-            log_event(f'owner: Instigator +0x{inst:X}, Controller +0x{ctrl:X} '
+            held = (f', Pawn.Weapon +0x{wpn:X} / Controller.Pawn +0x{pwn:X}'
+                    if (wpn and pwn) else ', Pawn.Weapon unresolved (sweep only)')
+            log_event(f'owner: Instigator +0x{inst:X}, Controller +0x{ctrl:X}{held} '
                       f'(want only the player; enemies and teammates are left alone)')
         else:
             log_event(f'owner: unresolved (Instigator={inst}, Controller={ctrl}) '
@@ -559,23 +580,27 @@ class Gow3Backend(BaseBackend):
         return self.owner_ok
 
     def _pawn_is_player(self, pawn):
-        """这个 Pawn 是不是玩家操控的：看它的 Controller 的类名。"""
+        """这个 Pawn 是不是玩家操控的：看它的 Controller 的类名。
+
+        缓存里连 Controller 指针一起存：Pawn 换人、或地址被新的 Pawn 复用时，
+        指针一变就重新判，不会拿旧结论。
+        """
         if not pawn:
             return False
-        v = self._pc_cache.get(pawn)
-        if v is not None:
-            return v
+        ctrl = self._u32(pawn + self.ctrl_off) if self.ctrl_off else 0
+        rec = self._pc_cache.get(pawn)
+        if rec is not None and rec[0] == ctrl:
+            return rec[1]
         v = False
-        if self.ctrl_off:
-            ctrl = self._u32(pawn + self.ctrl_off)
-            if ctrl:
-                ccls = self._u32(ctrl + self.CLS_OFF)
-                cn = self._name(self._u32(ccls + self.NAME_OFF) or 0) if ccls else ''
-                low = cn.split('_')[0].lower()
-                v = low.endswith('pc') or 'playercontroller' in low
-                if v:
-                    log_event(f'pawn 0x{pawn:08X}: controller {cn} -> player')
-        self._pc_cache[pawn] = v
+        if ctrl:
+            ccls = self._u32(ctrl + self.CLS_OFF)
+            cn = self._name(self._u32(ccls + self.NAME_OFF) or 0) if ccls else ''
+            low = cn.split('_')[0].lower()
+            v = low.endswith('pc') or 'playercontroller' in low
+            if v:
+                self._my_ctrl, self._my_pawn = ctrl, pawn
+                log_event(f'pawn 0x{pawn:08X}: controller {cn} -> player')
+        self._pc_cache[pawn] = (ctrl, v)
         return v
 
     def _owner_sanity(self, pawn):
@@ -609,20 +634,23 @@ class Gow3Backend(BaseBackend):
         return False
 
     def _player_weapon(self, obj):
-        """这把枪现在是不是在玩家手上（每把只判一次，判定结果缓存）。"""
-        v = self._own.get(obj)
-        if v is not None:
-            return v
-        v = False
-        if self.owner_ok:
-            pawn = self._u32(obj + self.inst_off)
-            if pawn and not self._owner_sanity(pawn):
-                v = True                  # 归属偏移不可信：退回老行为
-            else:
-                v = self._pawn_is_player(pawn)
+        """这把枪现在是不是在玩家手上。
+
+        缓存里连持有者 Pawn 一起存：捡枪时对象本身可能没换，只是 Instigator 从
+        敌人变成了玩家（Boomshot 这类重武器就是从敌人手里捡的），指针一变就重判。
+        只多读 4 个字节，换来「换手立刻生效」。
+        """
+        if not self.owner_ok:
+            return True                   # 归属字段没解析出来：退回老行为
+        pawn = self._u32(obj + self.inst_off)
+        rec = self._own.get(obj)
+        if rec is not None and rec[1] == pawn:
+            return rec[0]
+        if pawn and not self._owner_sanity(pawn):
+            v = True                      # 归属偏移不可信：退回老行为
         else:
-            v = True                      # 归属字段没解析出来：退回老行为
-        self._own[obj] = v
+            v = self._pawn_is_player(pawn)
+        self._own[obj] = (v, pawn)
         if not v and not self._owner_told:
             self._owner_told = True
             log_event(f'skip obj=0x{obj:08X}: not held by the player')
@@ -645,10 +673,13 @@ class Gow3Backend(BaseBackend):
             elif self._is_npc_weapon(cname):
                 continue
             out.append((obj, cname))
-        if not self._usable_logged and live:
-            self._usable_logged = True
+        sig = (len(out), len(live), tuple(o for o, _c in out))
+        if sig != self._usable_sig:
+            self._usable_sig = sig
+            names = ', '.join(c.replace('GearWeap_', '').replace('GearWeapon_', '')
+                              for _o, c in out[:4]) or '-'
             log_event(f'usable: {len(out)} player weapon(s) of {len(live)} tracked '
-                      f'(owner filter {"on" if self.owner_ok else "off"})')
+                      f'(owner filter {"on" if self.owner_ok else "off"}): {names}')
         return out
 
     def invalidate(self):
@@ -661,6 +692,11 @@ class Gow3Backend(BaseBackend):
         self._scan_try = 0.0        # 允许下一轮立刻重扫，别被重扫冷却挡住
         self.cancel = False
         self._snap = {}
+        # 归属结论是按「具体地址 + 持有者」算的，地址整批换掉之后必须一起作废
+        self._own = {}
+        self._pc_cache = {}
+        self._owner_checked = False
+        self._usable_sig = None
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
 
@@ -675,8 +711,10 @@ class Gow3Backend(BaseBackend):
         self._pc_cache = {}
         self._owner_checked = False
         self._owner_told = False
-        self._usable_logged = False
+        self._usable_sig = None
         self._meta = None
+        self._my_ctrl = None
+        self._my_pawn = None
         self.inst_off = self.ctrl_off = None
         self.pawn_cls = None
         self.owner_ok = False
@@ -709,10 +747,11 @@ class Gow3Backend(BaseBackend):
         有了这个，就不再需要另设一套「读失败的次数超过阈值才判定失效」的轮询启发式：
         每次要用之前都验一次类，验不过就是失效，确定性的。
         逐个剔除：扔一把枪只丢一条。整批失效（换关卡）：作废缓存，下一轮自动重扫。
-        新捡的枪靠 _sweep() 增量收进来，不用整表重扫。
+        新捡的枪靠 _sweep() 增量收进来；手上那把更直接，靠 _fast_hold() 读 Pawn.Weapon。
         """
         if getattr(self, 'cheat_active', False):
-            self._sweep()
+            self._fast_hold()          # 每拍：两个指针，拿到手上那把
+            self._sweep()              # 内部限速，10 秒才兜底扫一小段
         inst = self._instances()
         if not inst:
             return []
@@ -812,25 +851,24 @@ class Gow3Backend(BaseBackend):
 
     SWEEP_STEP = 1200            # 每轮沿游标扫多少个对象
     SWEEP_TAIL = 600             # 每轮顺便看表尾多少项（新生成的对象通常追加在末尾）
+    SWEEP_EVERY = 10.0           # 平时根本不扫：手上那把走 Pawn.Weapon，这里 10 秒兜底一次
 
     def _sweep(self):
-        """增量发现「新出现的」武器实例。
+        """增量发现「新出现的」武器实例——现在只是兜底，不再是主路径。
 
-        捡起一把新枪时游戏会新建 GearWeapon 对象，它不在连接时扫出来的那份缓存里，
-        所以以前只有换关卡才会重扫、新捡的枪永远补不到。全量重扫十几万对象要 1 秒多，
-        动不动就卡；这里每次只扫一小段（表尾一段 + 游标一段，约 30ms），
-        表尾负责立刻抓到刚刷出来的枪，游标负责一轮轮兜底。
-        只有开了作弊开关才跑，平时完全不扫。
+        手上那把由 _fast_hold() 直接读 PlayerController.Pawn.Weapon 拿到（两个指针），
+        所以捡枪不再需要等游标扫过来。这里留着是为了兜住那些「没经过手」就出现在
+        世界里的武器对象，10 秒才扫一小段（约 30ms），CPU 基本看不见。
         """
         if not self._inst or not self.proc:
             return 0
         now = time.time()
-        if now - self._sweep_ts < 0.15:
+        if now - self._sweep_ts < self.SWEEP_EVERY:
             return 0
         self._sweep_ts = now
-        # 对象表本身不便宜（十几万项），只在项数变了或超过 2 秒才重读
+        # 对象表本身不便宜（十几万项 ≈ 800KB），项数没变就一分钟内不重读
         count = self._u32(self.GOBJECTS + 4) or 0
-        if self._ptrs is None or count != self._ptrs_n or now - self._ptrs_ts > 2.0:
+        if self._ptrs is None or count != self._ptrs_n or now - self._ptrs_ts > 60.0:
             ptrs, _count = self._obj_table()
             if not ptrs:
                 return 0
@@ -854,6 +892,34 @@ class Gow3Backend(BaseBackend):
         if added:
             log_event(f'sweep: +{added} weapon object(s)')
         return added
+
+    def _fast_hold(self):
+        """把「玩家现在手上拿的那把」直接塞进缓存。
+
+        捡枪时游戏会新建一个武器对象，它落在对象表的哪个格子是随机的：
+        游标一轮要扫十几万项（GOW2 一圈二十多秒），落在游标后面就得等那么久
+        才被 _sweep() 发现——这就是「刚捡起来要等一会儿才补」的原因。
+        这里换个更直接的问法：读 PlayerController.Pawn.Weapon，一次两个指针，
+        捡枪后一拍（150ms）就知道手上是谁，顺便把它标成「玩家的」——
+        这把枪是玩家 Pawn 的 Weapon 字段，已经是铁证，不用再靠 Instigator 猜。
+        """
+        if not (self.weapon_off and self.pawn_off and self._my_ctrl):
+            return 0
+        pawn = self._u32(self._my_ctrl + self.pawn_off)
+        if not pawn:
+            return 0
+        self._my_pawn = pawn
+        obj = self._u32(pawn + self.weapon_off)
+        if not obj or obj in self._inst_set:
+            return 0
+        it = self._scan_obj(obj)
+        if not it:
+            return 0
+        self._inst.append(it)
+        self._inst_set.add(obj)
+        self._own[obj] = (True, pawn)
+        log_event(f'held weapon 0x{obj:08X} {it[1]} -> tracked (Pawn.Weapon)')
+        return 1
 
     def _read_ammo(self, obj):
         raw = self._rd(obj + self.USED_OFF, 12)
@@ -895,6 +961,7 @@ class Gow3Backend(BaseBackend):
         return [r[:7] for r in res]
 
     def freeze_snapshot(self):
+        """（界面已经没有「数值冻结」这个开关了，freeze_* 只留作回归测试与备用）"""
         self._snap = {}
         for obj, _cname in self._usable():
             v = self._read_ammo(obj)
@@ -1050,8 +1117,8 @@ class Gow2Backend(Gow3Backend):
     exe = 'gow2.exe'
     implemented = True
     has_native = False            # 该作没有可用的原生无限弹药位
-    refill_label = '自动补满\n只补玩家手上的枪，手雷这类小数量也补回'
-    refill_label_en = 'Auto refill\nPlayer weapons only, small items (grenades) included'
+    refill_label = '无限子弹\n只补玩家手上的枪，手雷这类小数量也补回'
+    refill_label_en = 'Infinite ammo\nPlayer weapons only, small items (grenades) included'
     native_label = ('游戏原生无限弹药/备弹\n'
                     '切 0x344 bit31、0x2B0 bit28（GOW2 未验证）')
     native_label_en = ('Native infinite ammo/reserve\n'
@@ -1412,8 +1479,7 @@ class Worker(QThread):
         self._lock = threading.Lock()
         self._cmds = deque()
         self._stop = False
-        self.freeze = False
-        self.refill = False
+        self.refill = False         # 唯一的作弊开关：无限子弹（补满）
         self.native_on = False
         self.visible = True
         self.last_reason = ''       # 断开/失败的原因，给界面决定提示文案
@@ -1434,12 +1500,9 @@ class Worker(QThread):
     def do_native(self, on):
         self._push('native', on)
 
-    def do_freeze_on(self):
-        self._push('freeze_on')
-
-    def set_modes(self, freeze, refill):
+    def set_modes(self, _unused, refill):
+        """_unused 是历史参数（原来第一个是数值冻结），留着只是不想改所有调用点。"""
         with self._lock:
-            self.freeze = freeze
             self.refill = refill
 
     def stop(self):
@@ -1467,7 +1530,7 @@ class Worker(QThread):
                 cmd = self._take()
 
             b = self.backend
-            active = self.freeze or self.refill
+            active = self.refill
             if b.proc:
                 now = time.time()
                 if now - last_alive > 1.0:
@@ -1484,11 +1547,8 @@ class Worker(QThread):
                         continue
                 try:
                     if b.implemented:
-                        # 有开关开着才做增量补扫（捡到新枪要能被发现），平时完全不扫
-                        b.cheat_active = bool(self.freeze or self.refill)
-                        # 只有开关打开时才做周期性写回，平时一秒钟一个周期也够用
-                        if self.freeze:
-                            b.freeze_apply()
+                        # 开了无限子弹才做增量补扫（捡到新枪要能被发现），平时完全不扫
+                        b.cheat_active = bool(self.refill)
                         if self.refill:
                             b.refill()
                         # 表格只在对着这个游戏面板、或开关生效时才刷新；
@@ -1511,7 +1571,6 @@ class Worker(QThread):
         kind, value = cmd
         b = self.backend
         if kind == 'connect':
-            self.freeze = False
             self.refill = False
             self.native_on = False       # 新连接一律从“无作弊”状态开始
             ok = b.connect()
@@ -1546,7 +1605,6 @@ class Worker(QThread):
                 b.set_native_flag(False)
                 self.native_on = False
             b.disconnect()
-            self.freeze = False
             self.refill = False
             self.last_reason = 'disconnect'
             log_event('disconnected')
@@ -1559,10 +1617,6 @@ class Worker(QThread):
             self.logLine.emit(tr(f'原生无限备弹标志 {"置位" if value else "清除"}，改动 {n} 处',
                                  f'Native infinite reserve flag {"set" if value else "cleared"} '
                                  f'— {n} locations'))
-        elif kind == 'freeze_on' and b.proc:
-            n = b.freeze_snapshot()
-            self.logLine.emit(tr(f'无限子弹已开启：冻结 {n} 把武器的弹药数值',
-                                 f'Infinite ammo on — {n} weapons frozen'))
 
 
 # --------------------------------------------------------------------------- #
@@ -1630,13 +1684,9 @@ class GamePanel(QWidget):
         g.setHorizontalSpacing(12)
         g.setVerticalSpacing(10)
 
-        self.chk_freeze = ToggleButton('')
-        self.chk_freeze.toggled.connect(self.on_freeze)
-        g.addWidget(self.chk_freeze, 0, 0, 1, 3)
-
         self.chk_refill = ToggleButton('')
         self.chk_refill.toggled.connect(self.on_refill)
-        g.addWidget(self.chk_refill, 1, 0, 1, 3)
+        g.addWidget(self.chk_refill, 0, 0, 1, 3)
 
         # 只有真正有可用原生位的作品才建这个按钮；没有就完全不建
         self._grid = g
@@ -1669,8 +1719,6 @@ class GamePanel(QWidget):
     def apply_lang(self):
         self._box.setTitle(tr('弹药（点一下切换，绿=开 红=关）',
                               'Ammo (click to toggle — green = on, red = off)'))
-        self.chk_freeze.setText(tr('无限子弹\n数值冻结在开启这一刻',
-                                   'Infinite ammo\nFreezes the count when you switch it on'))
         self.chk_refill.setText(tr(self.backend.refill_label, self.backend.refill_label_en))
         if self.chk_native is not None:
             self.chk_native.setText(self.backend.native_text())
@@ -1735,7 +1783,7 @@ class GamePanel(QWidget):
         if want and self.chk_native is None:
             self.chk_native = ToggleButton(self.backend.native_text())
             self.chk_native.toggled.connect(self.on_native)
-            self._grid.addWidget(self.chk_native, 2, 0, 1, 3)
+            self._grid.addWidget(self.chk_native, 1, 0, 1, 3)
             self.chk_native._restyle(False)
             self.chk_native.setEnabled(self.connected and self.backend.implemented)
         elif not want and self.chk_native is not None:
@@ -1745,8 +1793,7 @@ class GamePanel(QWidget):
             self.chk_native = None
 
     def set_controls_enabled(self, on):
-        for w in (self.chk_freeze, self.chk_refill):
-            w.setEnabled(on and self.backend.implemented)
+        self.chk_refill.setEnabled(on and self.backend.implemented)
         if self.chk_native is not None:
             self.chk_native.setEnabled(on and self.backend.implemented)
         self.btn_connect.setEnabled(True)
@@ -1787,7 +1834,7 @@ class GamePanel(QWidget):
 
     def reset_toggles(self):
         """断开/游戏退出/连接失败时，把所有作弊开关复位成红色。"""
-        for w in (self.chk_freeze, self.chk_refill, self.chk_native):
+        for w in (self.chk_refill, self.chk_native):
             if w is None:
                 continue
             # 屏蔽 toggled 是为了不触发“写内存”的槽函数，但颜色是靠 toggled 驱动的，
@@ -1830,19 +1877,11 @@ class GamePanel(QWidget):
                 text += f'　native flag {"on" if native else "off"}'
         self.lbl_weapons.setText(text)
 
-    def on_freeze(self, state):
-        on = bool(state) and self.connected
-        self.worker.set_modes(on, self.chk_refill.isChecked())
-        if on:
-            self.worker.do_freeze_on()      # 取基准值在工作线程里做
-        else:
-            self.say(tr('无限子弹已关闭', 'Infinite ammo off'))
-
     def on_refill(self, state):
         on = bool(state) and self.connected
-        self.worker.set_modes(self.chk_freeze.isChecked() and self.connected, on)
-        self.say(tr('自动补满已开启', 'Auto refill on') if on
-                 else tr('自动补满已关闭', 'Auto refill off'))
+        self.worker.set_modes(False, on)          # 只剩这一个开关：开=一直满
+        self.say(tr('无限子弹已开启', 'Infinite ammo on') if on
+                 else tr('无限子弹已关闭', 'Infinite ammo off'))
 
     def on_native(self, state):
         if self.connected:
@@ -2077,6 +2116,7 @@ class MainWindow(QMainWindow):
             _cfg_write()
 
     def closeEvent(self, event):
+        log_event('window closed by user')
         for p in self.panels.values():
             p.shutdown()
         super().closeEvent(event)
@@ -2097,7 +2137,47 @@ def app_icon():
     return QIcon()
 
 
+def _install_crash_log():
+    """给「进程莫名其妙没了」留证据。
+
+    pythonw 没有控制台，未捕获异常默认只往 stderr 丢（等于丢进虚空），
+    PyQt6 里槽函数抛异常还会直接 abort 进程。三件事都接上：
+      ① faulthandler：段错误 / 访问冲突这类硬崩，立刻把 Python 栈写进文件；
+      ② sys.excepthook + threading.excepthook：Python 层没接住的异常；
+      ③ atexit：正常退出也留一行，方便区分「被关掉」和「崩掉」。
+    """
+    import atexit
+    import faulthandler
+    import threading
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'GearsTrainer-crash.log')
+    try:
+        _fh = open(path, 'a', encoding='utf-8', buffering=1)
+        faulthandler.enable(file=_fh, all_threads=True)
+    except Exception:
+        pass
+
+    def hook(exc_type, exc, tb):
+        import traceback
+        text = ''.join(traceback.format_exception(exc_type, exc, tb))
+        log_event('UNCAUGHT ' + text.replace('\n', ' | ')[:1800])
+        try:
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write(f'--- {time.strftime("%Y-%m-%d %H:%M:%S")} uncaught ---\n{text}\n')
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = hook
+
+    def thook(args):
+        hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+    threading.excepthook = thook
+    atexit.register(lambda: log_event('program exit (normal)'))
+
+
 def main():
+    _install_crash_log()
     log_event('program started')       # 每次启动落一行，用来确认跑的是哪一版、什么时候启动的
     bootstrap_config()                 # 语言 / 上次选的作品
     try:
