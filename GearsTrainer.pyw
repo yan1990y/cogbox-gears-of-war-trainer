@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-23 r26'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-23 r27'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -374,7 +374,8 @@ class Gow3Backend(BaseBackend):
         self.inst_off = None        # GearWeapon.Instigator（指向持有者 Pawn）
         self.ctrl_off = None        # Pawn.Controller（玩家的是 PlayerController，AI 的是 AIController）
         self.owner_ok = False       # 两个偏移都解析出来了才按归属过滤
-        self._own = {}              # 武器对象 -> 是不是玩家的（每把只判一次）
+        self._own = {}              # 武器对象 -> (是不是玩家的, 持有者 Pawn, 判定时刻)
+        self.OWN_FAIL_TTL = 2.0     # 「不是玩家的」这个结论多久后重新问一次（秒）
         self._pc_cache = {}         # Pawn -> 是不是玩家操控
         self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
         self.pawn_cls = None        # Pawn 类指针（校验归属用）
@@ -644,13 +645,19 @@ class Gow3Backend(BaseBackend):
             return True                   # 归属字段没解析出来：退回老行为
         pawn = self._u32(obj + self.inst_off)
         rec = self._own.get(obj)
+        now = time.time()
         if rec is not None and rec[1] == pawn:
-            return rec[0]
+            # 肯定结论可以一直贴着这地址用（持有者不变就还是玩家的）；
+            # 否定结论必须过期重判：换关卡/刚捡起来那一小会儿，枪已经挂到玩家 Pawn 上，
+            # 但 Pawn.Controller 还没写好，会被判成「不是玩家的」——之后持有者指针不变，
+            # 这个错误的“否”就永久粘住了（火焰喷射器补不到就是撞这儿）。
+            if rec[0] or now - rec[2] < self.OWN_FAIL_TTL:
+                return rec[0]
         if pawn and not self._owner_sanity(pawn):
             v = True                      # 归属偏移不可信：退回老行为
         else:
             v = self._pawn_is_player(pawn)
-        self._own[obj] = (v, pawn)
+        self._own[obj] = (v, pawn, now)
         if not v and not self._owner_told:
             self._owner_told = True
             log_event(f'skip obj=0x{obj:08X}: not held by the player')
@@ -910,14 +917,19 @@ class Gow3Backend(BaseBackend):
             return 0
         self._my_pawn = pawn
         obj = self._u32(pawn + self.weapon_off)
-        if not obj or obj in self._inst_set:
+        if not obj:
+            return 0
+        # 「这把枪是玩家 Pawn 的 Weapon 字段」是铁证：不管它先前在缓存里被怎么判过，
+        # 这里都按玩家记一次。以前对“已在缓存”的对象直接 return，于是某次在换关卡
+        # 窗口里判出的“不是玩家的”会永久粘在这把枪上（火焰喷射器补不到就是这原因）。
+        self._own[obj] = (True, pawn, time.time())
+        if obj in self._inst_set:
             return 0
         it = self._scan_obj(obj)
         if not it:
             return 0
         self._inst.append(it)
         self._inst_set.add(obj)
-        self._own[obj] = (True, pawn)
         log_event(f'held weapon 0x{obj:08X} {it[1]} -> tracked (Pawn.Weapon)')
         return 1
 
