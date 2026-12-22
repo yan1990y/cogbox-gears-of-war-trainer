@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-23 r24'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-23 r25'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -1480,7 +1480,6 @@ class Worker(QThread):
         self._cmds = deque()
         self._stop = False
         self.refill = False         # 唯一的作弊开关：无限子弹（补满）
-        self.native_on = False
         self.visible = True
         self.last_reason = ''       # 断开/失败的原因，给界面决定提示文案
 
@@ -1496,9 +1495,6 @@ class Worker(QThread):
     def do_cancel(self):
         # 直接置标志，不走命令队列：连接/扫描正在这个线程里跑，队列要等它结束才读
         self.backend.cancel = True
-
-    def do_native(self, on):
-        self._push('native', on)
 
     def set_modes(self, _unused, refill):
         """_unused 是历史参数（原来第一个是数值冻结），留着只是不想改所有调用点。"""
@@ -1571,8 +1567,7 @@ class Worker(QThread):
         kind, value = cmd
         b = self.backend
         if kind == 'connect':
-            self.refill = False
-            self.native_on = False       # 新连接一律从“无作弊”状态开始
+            self.refill = False            # 新连接一律从“无作弊”状态开始
             ok = b.connect()
             if not ok:
                 self.last_reason = 'fail'
@@ -1601,9 +1596,6 @@ class Worker(QThread):
             b.cancel = True
             self.logLine.emit(tr('正在取消连接…', 'Cancelling…'))
         elif kind == 'disconnect':
-            if self.native_on and b.proc and b.implemented:
-                b.set_native_flag(False)
-                self.native_on = False
             b.disconnect()
             self.refill = False
             self.last_reason = 'disconnect'
@@ -1611,12 +1603,6 @@ class Worker(QThread):
             self.stateChanged.emit(False, 0)
             self.rowsReady.emit([])
             self.logLine.emit(tr('已断开', 'Disconnected'))
-        elif kind == 'native' and b.proc:
-            n = b.set_native_flag(bool(value))
-            self.native_on = bool(value)
-            self.logLine.emit(tr(f'原生无限备弹标志 {"置位" if value else "清除"}，改动 {n} 处',
-                                 f'Native infinite reserve flag {"set" if value else "cleared"} '
-                                 f'— {n} locations'))
 
 
 # --------------------------------------------------------------------------- #
@@ -1644,8 +1630,6 @@ class ToggleButton(QPushButton):
 
 
 class GamePanel(QWidget):
-    COLS = ['地址', '类型', '已用', '弹匣', '余量', '备弹', '原生标志']
-
     def __init__(self, backend, parent=None):
         super().__init__(parent)
         self.backend = backend
@@ -1688,10 +1672,10 @@ class GamePanel(QWidget):
         self.chk_refill.toggled.connect(self.on_refill)
         g.addWidget(self.chk_refill, 0, 0, 1, 3)
 
-        # 只有真正有可用原生位的作品才建这个按钮；没有就完全不建
+        # 原生「无限备弹」标志按钮也去掉了：无限子弹已经把备弹推到上限，
+        # 那个 bit 只是游戏自己的同义开关，多一个按钮只会让人犹豫要不要都开。
+        # 后端 set_native_flag 保留着（不在界面上暴露），需要时能一行代码接回来。
         self._grid = g
-        self.chk_native = None
-        self._sync_native_button()
 
         g.setColumnStretch(2, 1)
         lay.addWidget(self._box)
@@ -1720,8 +1704,6 @@ class GamePanel(QWidget):
         self._box.setTitle(tr('弹药（点一下切换，绿=开 红=关）',
                               'Ammo (click to toggle — green = on, red = off)'))
         self.chk_refill.setText(tr(self.backend.refill_label, self.backend.refill_label_en))
-        if self.chk_native is not None:
-            self.chk_native.setText(self.backend.native_text())
         self._refresh_connect()
         self._refresh_state()
         self._refresh_hint()
@@ -1772,30 +1754,8 @@ class GamePanel(QWidget):
             self.lbl_hint.setText(tr(f'等待 {exe} 启动', f'Waiting for {exe}'))
             self.lbl_hint.setStyleSheet('')
 
-    # ---------------- 原生标志按钮 ----------------
-    def _sync_native_button(self):
-        """按后端当前状态建 / 拆“原生标志”按钮。
-
-        3 代是构造时就有的；审判要连上游戏、读到属性表之后才知道有没有这个位，
-        所以连接成功后还要再同步一次。
-        """
-        want = bool(getattr(self.backend, 'has_native', False))
-        if want and self.chk_native is None:
-            self.chk_native = ToggleButton(self.backend.native_text())
-            self.chk_native.toggled.connect(self.on_native)
-            self._grid.addWidget(self.chk_native, 1, 0, 1, 3)
-            self.chk_native._restyle(False)
-            self.chk_native.setEnabled(self.connected and self.backend.implemented)
-        elif not want and self.chk_native is not None:
-            self.chk_native.blockSignals(True)
-            self.chk_native.setParent(None)
-            self.chk_native.deleteLater()
-            self.chk_native = None
-
     def set_controls_enabled(self, on):
         self.chk_refill.setEnabled(on and self.backend.implemented)
-        if self.chk_native is not None:
-            self.chk_native.setEnabled(on and self.backend.implemented)
         self.btn_connect.setEnabled(True)
 
     def say(self, text):
@@ -1822,7 +1782,6 @@ class GamePanel(QWidget):
         self.connected = ok
         self.pid = pid or 0
         self.phase = 'connected' if ok else 'idle'
-        self._sync_native_button()          # 审判这类“连上才知道有没有原生位”的，在这里长按钮
         self._refresh_connect()
         self._refresh_state()
         if not ok:
@@ -1833,18 +1792,15 @@ class GamePanel(QWidget):
         self.set_controls_enabled(ok)
 
     def reset_toggles(self):
-        """断开/游戏退出/连接失败时，把所有作弊开关复位成红色。"""
-        for w in (self.chk_refill, self.chk_native):
-            if w is None:
-                continue
-            # 屏蔽 toggled 是为了不触发“写内存”的槽函数，但颜色是靠 toggled 驱动的，
-            # 所以复位后要手动刷一次样式，否则按钮会一直是绿的
-            w.blockSignals(True)
-            w.setChecked(False)
-            w.blockSignals(False)
-            w._restyle(False)
+        """断开/游戏退出/连接失败时，把作弊开关复位成红色。"""
+        w = self.chk_refill
+        # 屏蔽 toggled 是为了不触发“写内存”的槽函数，但颜色是靠 toggled 驱动的，
+        # 所以复位后要手动刷一次样式，否则按钮会一直是绿的
+        w.blockSignals(True)
+        w.setChecked(False)
+        w.blockSignals(False)
+        w._restyle(False)
         self.worker.set_modes(False, False)
-        self.worker.native_on = False
 
     def on_lost(self):
         self.phase = 'idle'
@@ -1864,17 +1820,13 @@ class GamePanel(QWidget):
                                         'No player-held weapon yet — get in-game and hold a gun'))
             return
         held = rows[0]                      # 已按「已用发数」降序，第一行就是手上那把
-        _addr, name, used, mag, left, spare, native = held
+        _addr, name, used, mag, left, spare, _native = held
         if LANG == 'zh':
             text = (f'只管玩家手上 <b>{len(rows)}</b> 把　｜　手持 <b>{name}</b>：'
                     f'弹匣 <b>{left}/{mag}</b>　备弹 <b>{spare}</b>　合计 <b>{left + spare}</b>')
-            if self.chk_native is not None:
-                text += f'　原生标志 {"开" if native else "关"}'
         else:
             text = (f'<b>{len(rows)}</b> player weapon(s) tracked　|　holding <b>{name}</b>: '
                     f'mag <b>{left}/{mag}</b>　reserve <b>{spare}</b>　total <b>{left + spare}</b>')
-            if self.chk_native is not None:
-                text += f'　native flag {"on" if native else "off"}'
         self.lbl_weapons.setText(text)
 
     def on_refill(self, state):
@@ -1882,10 +1834,6 @@ class GamePanel(QWidget):
         self.worker.set_modes(False, on)          # 只剩这一个开关：开=一直满
         self.say(tr('无限子弹已开启', 'Infinite ammo on') if on
                  else tr('无限子弹已关闭', 'Infinite ammo off'))
-
-    def on_native(self, state):
-        if self.connected:
-            self.worker.do_native(bool(state))
 
     def is_locked(self):
         # 连上游戏就锁住切换，不用等作弊开关
@@ -2049,10 +1997,10 @@ class MainWindow(QMainWindow):
     def _set_tip(self):
         self._tip.setText(tr(
             '只改弹药。2 代 / 审判的弹药字段在连接时按各自的对象属性表识别，'
-            '识别不到就直接报错、不会往猜出来的地址写；关闭窗口不影响已置上的标志位。',
+            '识别不到就直接报错、不会往猜出来的地址写；断开或关窗口开关自动复位。',
             'Ammo only. For Gears 2 / Judgment the field offsets are resolved from each '
             "game's own property table on connect; if they can't be found the app refuses "
-            'instead of writing to a guessed address. Closing the window keeps flags set.'))
+            'instead of writing to a guessed address. Disconnect or closing resets the switch.'))
 
     def _fill_game_list(self):
         for i, g in enumerate(GAMES):

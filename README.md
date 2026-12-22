@@ -16,24 +16,27 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 给 **COGBox / rexglue** 移植版《战争机器》做的一个小工具，单文件 PyQt6 界面，在 Windows 上跑。
 它只做一件事：**改弹药**——点开那个开关，玩家手上的枪就一直满着（已用发数每 150 ms 清零、
-备弹推到这把枪自己的设计上限、手雷补到 4 颗）；游戏本身支持的作品还能顺手打开原生的“无限备弹”标志位。
+备弹推到这把枪自己的设计上限、手雷补到 4 颗）。
 
 不碰血量、坐标、伤害，也不打代码补丁；读的是模拟器映射进游戏进程的 Xbox 360 guest 内存。
 所有内存读写都在后台线程里做，界面不会因为扫描二十万个对象而卡住。
 
 > 仅支持单机模式，不支持合作模式，也不要在联机对局里使用。
 
-![GearsTrainer 界面：左侧三作列表，中间是作弊开关（红=关，开时变绿）——上一个是无限子弹，游戏本身有原生位时下面多一个「原生无限备弹」；右上角连接按钮与实时的武器／弹匣／备弹摘要](docs/screenshot-zh.png)
+![GearsTrainer 界面：左侧三作列表，中间只有一个作弊开关（红=关，开时变绿）和实时的武器／弹匣／备弹摘要，右上角是连接按钮](docs/screenshot-zh.png)
 
 ### 功能
 
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
 | 无限子弹：已用清零 + 备弹补到该枪上限（手雷补到 4 颗） | ✅ | ✅ | ✅ |
-| 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-> 以前的「数值冻结」按钮已经删掉：补满本身就在做同一件事而且更彻底（冻结只是把“已用”钉在
-> 基准值，补满还会把备弹推到上限），留两个按钮只会让人以为要开两个。
+界面就这一个开关，三作一致。以前还有「数值冻结」和「游戏原生无限备弹标志」两个按钮，都删掉了：
+
+- **数值冻结**：补满本身就在做同一件事而且更彻底（冻结只是把“已用”钉在基准值，补满还会把备弹推到上限）。
+- **原生标志**（3 代 `+0x2C4 bit23` / 审判 `+0x2C8 bit21`，也就是游戏自己的 `bInfiniteSpareAmmo`）：
+  效果和补满重叠，多一个按钮只会让人犹豫要不要两个都开。后端代码留着（`set_native_flag`），
+  真要时一行就能接回界面。
 
 「补满」不是补一个弹匣，而是补到**这把枪自己的设计上限**：直接读 `GearWeapon` 上的
 `WeaponMaxSpareAmmo`（float）和 `WeaponMagSize`（float），每把枪都不一样。实测：
@@ -104,7 +107,6 @@ Not affiliated with COGBox or Xbox Game Studios.
 | `WeaponMagSize`（每匣容量，float） | `+0x418` | `+0x3BC` | `+0x420`（连接时解析） |
 | `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | `+0x3C0` | `+0x424`（连接时解析） |
 | `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
-| 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
 `Children +68`、属性偏移 `+84`、bool 掩码 `+104`。
@@ -142,18 +144,17 @@ pythonw GearsTrainer.pyw
 
 1. 先开游戏，进到关卡里。
 2. 打开修改器，左侧选作品，点「连接游戏」（首次扫描几秒，可以点一下取消）。
-3. 点「无限子弹」「自动补满」切换，绿色=开，红色=关；3 代和审判还有一个原生标志按钮。
+3. 点「无限子弹」切换，绿色=开，红色=关。断开连接、游戏退出或关掉修改器都会自动复位。
 
 ### 已知限制
 
 - **仅支持单机，不支持合作模式**。
 - 槽位地址是特定 build 的；换了 TU 或别的移植版本要重新找槽位。
-- 2 代没有可用的原生无限弹药位，只有两个外部开关（这是游戏本身没有这个属性，不是没找到）。
+- 2 代没有可用的原生无限弹药位，所以三作统一用「改数值补满」这条路，界面也就只有一个开关。
 - 枪械的备弹上限直接读游戏的 `WeaponMaxSpareAmmo`（每把枪不同）；万一该字段读不到
   （别的 build），会退回“连接后见过的最大备弹”，再不行就不写。
 - 手雷固定补到 4 颗（2 代实战验证；备弹写 3 + 手上 1 颗 = HUD 4）。
 - 审判和 2 代的弹药字段靠属性表解析，属性表结构变了会直接连不上，而不是乱写。
-- 关闭修改器不会撤销已经打开的原生标志位，需要先点一下关掉再退出。
 
 ### 许可
 
@@ -172,8 +173,7 @@ MIT，详见 [LICENSE](LICENSE)。
 A small tool for the **COGBox / rexglue** PC builds of Gears of War. Single-file
 PyQt6 GUI, runs on Windows. It does exactly one thing: **ammo** — one switch keeps the
 player's guns topped up (rounds-used zeroed every 150 ms, reserve pushed to that weapon's own
-design cap, grenades back to 4), plus the game's own "infinite spare ammo" flag where the game
-has one.
+design cap, grenades back to 4).
 
 No health, no position, no damage, no code patching. It reads the Xbox 360 guest
 memory the emulator maps into the game process. All memory work happens on a
@@ -181,18 +181,23 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 
 > **Single-player only — co-op is not supported.** Do not use it online.
 
-![GearsTrainer UI: game list on the left, the cheat switch in the middle (red = off, green = on) — infinite ammo on top, plus a "native infinite reserve flag" where the game has such a bit; connect button and a live weapon / magazine / reserve summary](docs/screenshot-en.png)
+![GearsTrainer UI: game list on the left, a single cheat switch in the middle (red = off, green = on) with a live weapon / magazine / reserve summary, connect button top right](docs/screenshot-en.png)
 
 ### Features
 
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
 | Infinite ammo: zero rounds-used + reserve up to the weapon's cap (grenades to 4) | ✅ | ✅ | ✅ |
-| Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
-> The old "freeze the count" switch is gone on purpose: refill already does the same thing and
-> goes further (freeze only pins "rounds used" to a baseline, refill also pushes the reserve to
-> the cap). Two buttons just made people think both had to be on.
+One switch only, same in all three games. Two older buttons were removed:
+
+- **Freeze the count** — refill already does the same thing and goes further (freeze only pins
+  "rounds used" to a baseline; refill also pushes the reserve to the cap). Two buttons just made
+  people think both had to be on.
+- **Native "infinite spare ammo" flag** (GOW3 `+0x2C4 bit23`, Judgment `+0x2C8 bit21`, i.e. the
+  game's own `bInfiniteSpareAmmo`) — overlaps with refill, and the extra button only left people
+  wondering whether both had to be on. The backend call (`set_native_flag`) is still there; wiring
+  it back to a button is a one-liner.
 
 "Refill" does not mean one magazine — it fills to **the weapon's own design cap**,
 read straight from `WeaponMaxSpareAmmo` (float) and `WeaponMagSize` (float).
@@ -283,7 +288,6 @@ build or TU needs new slots.**
 | `WeaponMagSize` (per-mag cap, float) | `+0x418` | `+0x3BC` | resolved (`+0x4C0` measured) |
 | `WeaponMaxSpareAmmo` (reserve cap, float) | `+0x41C` | `+0x3C0` | resolved (used if present) |
 | `InitialMagazines` (constant, read-only) | `+0x4B0` | — | resolved |
-| native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
 
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
 `SuperStruct +64`, `Children +68`, property offset `+84`, bool mask `+104`.
@@ -324,22 +328,21 @@ working directory set to the folder that holds it.
 1. Start the game, get into a level.
 2. Open the trainer, pick the game on the left, click **Connect** (the first scan
    takes a few seconds; click the button again to cancel).
-3. Toggle **Infinite ammo**: green = on, red = off. GOW3 and Judgment also have a
-   native-flag button.
+3. Toggle **Infinite ammo**: green = on, red = off. Disconnecting, the game exiting,
+   or closing the trainer resets the switch.
 
 ### Limits
 
 - **Single-player only — co-op is not supported.**
 - Slot addresses are build-specific; a different TU or port needs new ones.
-- GOW2 has no usable native infinite-ammo bit — only the external switch. The game
-  simply has no such property.
+- GOW2 has no usable native infinite-ammo bit, so all three games share the same
+  "write the values" approach — which is why there is only one switch.
 - Reserve caps are read from the game's own `WeaponMaxSpareAmmo` (each weapon
   differs). If that field is unreadable on some other build, the trainer falls back
   to the largest reserve seen since connecting, and writes nothing if it has none.
 - Grenades always fill to 4 (verified on GOW2: reserve 3 + 1 in hand = 4 on the HUD).
 - GOW2 and Judgment resolve ammo fields from the property table; if that table
   changes, the trainer fails to connect instead of writing somewhere random.
-- Closing the trainer does not clear a native flag you switched on; turn it off first.
 
 ### License
 
