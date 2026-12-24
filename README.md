@@ -30,6 +30,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
 | 无限子弹：已用清零 + 备弹补到该枪上限（手雷补到 4 颗） | ✅ | ✅ | ✅ |
+| 枪管过热清零（重机枪那类会过热停火的枪） | ✅ | ✅ | ✅ |
 | 无敌：只把玩家自己的血量钉回上限（步行 / 骑载具都算） | ✅ | ✅ | ✅ |
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
@@ -47,6 +48,15 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 2 代：Lancer 500（50）、手枪 120（12）、霰弹 31（8）、狙击 23（1）、手雷 3（HUD 3+1=4 颗）
 - 审判：Lancer 360（60）、手枪 72（12）、霰弹 31（8）、手雷 3；偏移不写死，连接时从属性表解析
   （实测 `+0x424` / `+0x420`）
+
+**枪管过热**跟着「无限子弹」一起处理掉了（不再单独一个按钮）：
+
+- 能过热的枪（重机枪、转管炮这类）在 `GearWeapon` 上有 `CurrentBarrelHeat`（float，2 代 `+0x8FC`）
+  和 `GoalBarrelHeat`（`+0x904`），打到 `MaxBarrelHeat` 才会置 `bOverheated`、进惩罚冷却。
+- 补满那一拍顺手把这两个**运行时值**清零，热量永远到不了上限，也就不会停火冷却。
+- 只清这两个当前值，`MaxBarrelHeat` / `BarrelHeatPerShot` / `BarrelHeatCooldownTime` 这些**设计值
+  一个字节都不动**；本来就为 0（不能过热的枪）读一下发现是 0 就不写，等于零开销。
+- `bOverheated` 不强行清位：热量到不了上限，游戏自己就不会置它，也用不着去碰每个子类各自的偏移。
 
 **无敌**是第二个开关，只保护玩家自己那一两个 Pawn：
 
@@ -126,6 +136,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 | `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
 | `Health` / `HealthMax`（无敌，int） | `+0x2B4` / `+0x2B8` | 连接时解析 | 连接时解析 |
+| `CurrentBarrelHeat` / `GoalBarrelHeat`（过热，float） | `+0x8FC` / `+0x904` | 连接时解析 | 连接时解析 |
 | `Actor.Owner`（骑载具时串玩家本体，int） | `+0x98` | 连接时解析 | 连接时解析 |
 
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
@@ -210,6 +221,7 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
 | Infinite ammo: zero rounds-used + reserve up to the weapon's cap (grenades to 4) | ✅ | ✅ | ✅ |
+| Barrel heat zeroed (weapons that overheat and stop firing) | ✅ | ✅ | ✅ |
 | God mode: pins only the player's own health back to max (on foot or riding) | ✅ | ✅ | ✅ |
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
@@ -233,6 +245,20 @@ Measured:
 - Judgment: Lancer 360 (60), pistol 72 (12), shotgun 31 (8), grenade 3; offsets are not
   hardcoded — resolved from its property table (`+0x424` / `+0x420` measured). If the
   field is missing, it falls back to the largest reserve seen since connecting.
+
+**Barrel heat** is handled by the same "Infinite ammo" switch (no separate button):
+
+- Weapons that can overheat (heavy machine guns, rotary cannons) carry
+  `CurrentBarrelHeat` (float, GOW2 `+0x8FC`) and `GoalBarrelHeat` (`+0x904`) on
+  `GearWeapon`; only when heat reaches `MaxBarrelHeat` does the game set `bOverheated`
+  and force a penalty cooldown.
+- The refill tick zeroes those two **runtime** values, so heat never reaches the cap and
+  the gun never stops to cool down.
+- Only those runtime values are touched: `MaxBarrelHeat`, `BarrelHeatPerShot` and
+  `BarrelHeatCooldownTime` (design values) are never written. Weapons that can't overheat
+  already read 0, so nothing is written for them — zero cost.
+- `bOverheated` is not force-cleared: heat never reaches the cap, so the game never sets it
+  and there is no need to touch each subclass's own offset.
 
 **God mode** is the second switch, and it covers only the player's own pawns:
 
@@ -335,6 +361,7 @@ build or TU needs new slots.**
 | `InitialMagazines` (constant, read-only) | `+0x4B0` | — | resolved |
 | native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
 | `Health` / `HealthMax` (god mode, int) | `+0x2B4` / `+0x2B8` | resolved | resolved |
+| `CurrentBarrelHeat` / `GoalBarrelHeat` (overheat, float) | `+0x8FC` / `+0x904` | resolved | resolved |
 | `Actor.Owner` (links body ↔ vehicle when riding, int) | `+0x98` | resolved | resolved |
 
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,

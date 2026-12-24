@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r29'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r30'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -226,8 +226,8 @@ class BaseBackend:
     # 唯一的作弊开关（点一下绿=开、再点红=关）。数值冻结那套已经去掉：
     # 补满本身每 150ms 把「已用发数」清零、备弹推到上限，效果就是一直满，
     # 冻结只是同一件事的一半，留着反而让人以为要开两个。
-    refill_label = '无限子弹\n只补玩家手上的枪：弹匣归零已用、备弹推到上限'
-    refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up'
+    refill_label = '无限子弹\n只补玩家手上的枪：已用清零、备弹推到上限，枪管热量也清零'
+    refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up, cools the barrel'
     # 无敌：只把玩家自己那几个 Pawn 的血量钉回上限，敌人的一个字节都不碰
     has_god = False             # 连接时在属性表里找到 Health / HealthMax 才置 True
     god_label = '无敌\n只护玩家自己：血掉多少补回多少，敌人和队友一个字节都不碰'
@@ -399,6 +399,8 @@ class Gow3Backend(BaseBackend):
         self.health_off = None      # Pawn.Health（int）
         self.health_max_off = None  # Pawn.HealthMax（int）
         self.owner_link_off = None  # Actor.Owner：串玩家本体 / 载具用
+        self.heat_off = None        # CurrentBarrelHeat（float）：枪管过热
+        self.heat_goal_off = None   # GoalBarrelHeat（float）
         self._pawns = []            # [(obj, 类名, 类指针)]
         self._god_list = []         # 上一次算出来的玩家 Pawn 地址（1 秒有效）
         self._god_ts = 0.0
@@ -634,6 +636,31 @@ class Gow3Backend(BaseBackend):
         self.owner_link_off = own_off
         if own_off:
             log_event(f'god: Actor.Owner +0x{own_off:X} (骑载具时用来串玩家本体/载具)')
+
+        # 枪管过热：所有能过热的枪共用 GearWeapon 上的 CurrentBarrelHeat（float）。
+        # 热到上限才会置 bOverheated、进惩罚冷却；每拍把热量清零，就永远不会到上限。
+        # 不写 MaxBarrelHeat / BarrelHeatPerShot 这些设计值，只清运行时的当前值。
+        heat = goal = None
+        hdepth = gdepth = -1
+        for obj, nidx, _cls, _cn in meta['objs']:
+            nm = self._name(nidx)
+            if nm not in ('CurrentBarrelHeat', 'GoalBarrelHeat'):
+                continue
+            outer = self._u32(obj + self.OUTER_OFF)
+            if outer not in wh:
+                continue
+            off = self._u32(obj + self.PROP_OFF)
+            if not off:
+                continue
+            if nm == 'CurrentBarrelHeat' and wh[outer] > hdepth:
+                heat, hdepth = off, wh[outer]
+            elif nm == 'GoalBarrelHeat' and wh[outer] > gdepth:
+                goal, gdepth = off, wh[outer]
+        self.heat_off, self.heat_goal_off = heat, goal
+        if heat:
+            log_event(f'heat: CurrentBarrelHeat +0x{heat:X}'
+                      + (f', GoalBarrelHeat +0x{goal:X}' if goal else '')
+                      + ' (zeroed every tick while refilling)')
         if self.owner_ok:
             held = (f', Pawn.Weapon +0x{wpn:X} / Controller.Pawn +0x{pwn:X}'
                     if (wpn and pwn) else ', Pawn.Weapon unresolved (sweep only)')
@@ -825,6 +852,7 @@ class Gow3Backend(BaseBackend):
         self.has_god = False
         self.health_off = self.health_max_off = None
         self.owner_link_off = None
+        self.heat_off = self.heat_goal_off = None
         self._pawns = []
         self._god_list, self._god_ts = [], 0.0
 
@@ -1344,6 +1372,7 @@ class Gow3Backend(BaseBackend):
             return 0
         n = 0
         for obj, cname in self._usable():
+            n += self._cool(obj)
             pair = self._pair(obj)
             if pair is None:
                 continue
@@ -1361,6 +1390,28 @@ class Gow3Backend(BaseBackend):
                 self._cap[cname] = spare
             if not used and 0 < cap <= 5000 and spare < cap:
                 if self._w32(obj, self.SPARE_OFF, cap, 'refill'):
+                    n += 1
+        return n
+
+    def _cool(self, obj):
+        """把枪管热量清零，过热条就永远涨不上去。
+
+        能过热的枪（重机枪 / 转管炮这类）在 GearWeapon 上有 CurrentBarrelHeat（float），
+        打到 MaxBarrelHeat 才会置 bOverheated、进惩罚冷却。这里只清「当前热量」和
+        「目标热量」两个运行时值，设计值（MaxBarrelHeat / BarrelHeatPerShot）一个字节都不动；
+        不能过热的枪这两个字段本来就是 0，读一下发现是 0 就不写，等于零开销。
+        """
+        if not self.heat_off:
+            return 0
+        n = 0
+        raw = self._rd(obj + self.heat_off, 4)
+        if raw and len(raw) == 4 and int.from_bytes(raw, 'big'):
+            if self._w32(obj, self.heat_off, 0, 'cool'):
+                n += 1
+        if self.heat_goal_off:
+            raw = self._rd(obj + self.heat_goal_off, 4)
+            if raw and len(raw) == 4 and int.from_bytes(raw, 'big'):
+                if self._w32(obj, self.heat_goal_off, 0, 'cool'):
                     n += 1
         return n
 
