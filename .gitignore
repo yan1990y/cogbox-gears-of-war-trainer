@@ -3,7 +3,6 @@ __pycache__/
 *.py[cod]
 
 # 运行时生成的配置（含本机记住的游戏/语言）
-GearsTrainer.json
 
 # 运行时写入留痕（只在崩溃排查时用）
 GearsTrainer-writes.log
