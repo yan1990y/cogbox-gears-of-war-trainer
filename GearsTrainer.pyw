@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-23 r27'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r28'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -378,6 +378,7 @@ class Gow3Backend(BaseBackend):
         self.OWN_FAIL_TTL = 2.0     # 「不是玩家的」这个结论多久后重新问一次（秒）
         self._pc_cache = {}         # Pawn -> 是不是玩家操控
         self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
+        self._sanity_bad = 0        # 归属自检连续对不上的次数（3 次才关过滤）
         self.pawn_cls = None        # Pawn 类指针（校验归属用）
         self._owner_told = False    # 归属不明只记一次日志，别刷屏
         self._usable_sig = None      # 「接管了哪几把」一变就记一行日志（也用来排查漏补）
@@ -388,6 +389,8 @@ class Gow3Backend(BaseBackend):
         self.pawn_off = None        # Controller.Pawn
         self._my_ctrl = None        # 玩家自己的 Controller
         self._my_pawn = None        # 玩家自己的 Pawn
+        self._learn_ts = 0.0        # 上次「从缓存武器反推玩家 controller」的时刻
+        self._want_rescan = False   # 对象表跳变后，等静默期过去就整表重扫一次
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -421,7 +424,11 @@ class Gow3Backend(BaseBackend):
             self._objcount = count
             if prev and count and abs(count - prev) > 2000:
                 self._quiet_until = now + 2.5
-                log_event(f'object churn {prev} -> {count}, writes paused 2.5s')
+                # 整表跳变 = 换关卡 / 回主菜单 / 读档：所有武器对象都换地址了。
+                # 静默期过后做一次整表重扫（约 5 秒），不要指望每 10 秒 1200 项的
+                # 游标扫——那要二十多分钟才转一圈，玩家会以为“补子弹失效了”。
+                self._want_rescan = True
+                log_event(f'object churn {prev} -> {count}, writes paused 2.5s, rescan queued')
                 return False
         return True
 
@@ -608,15 +615,21 @@ class Gow3Backend(BaseBackend):
         """第一次拿到持有者 Pawn 时验一下：它得真是 Pawn 的子类。
 
         2 代的 UProperty 布局和 3 代不同（偏移字段 +0x64 对 +0x54），万一读到的是
-        别的字段，Instigator 就会变成垃圾指针。这里一旦发现不对，立刻关掉归属过滤、
-        退回「按类名排除敌人」的老行为——宁可少补，不能拿错偏移去判归属。
+        别的字段，Instigator 就会变成垃圾指针。所以这里要验一下。
         判据走类谱系（super 链能不能走到 Pawn），不看类名：炮塔、载具这些持有者
         的类名里根本没有 "Pawn" 字样，靠名字会误判。
+
+        返回值：True = 归属过滤还能用；False = 偏移不可信，退回「按类名排除敌人」。
+
+        **连续 3 次对不上才判定偏移不可信**：回主菜单再进关卡的那一刻，Instigator
+        里常常先挂着一个半废对象（类指针刚被清、或已被复用），一次瞬时脏读就永久
+        关掉归属过滤的话，玩家 Pawn 再也认不出来，`_fast_hold()` 跟着失灵、
+        只剩每 10 秒 1200 项的慢扫兜底——表现就是“换局后补子弹失效”。
         """
         if self._owner_checked:
             return True
-        self._owner_checked = True
         if not self.pawn_cls:             # 没找到 Pawn 类，无从校验，按可信处理
+            self._owner_checked = True
             return True
         cls = self._u32(pawn + self.CLS_OFF) if pawn else 0
         c = cls
@@ -624,13 +637,19 @@ class Gow3Backend(BaseBackend):
             if not c:
                 break
             if c == self.pawn_cls:
+                self._sanity_bad = 0
+                self._owner_checked = True
                 return True
             c = self._u32(c + self.SUPER_OFF)
+        self._sanity_bad += 1
+        if self._sanity_bad < 3:
+            return True                  # 先按可信处理：这一把暂时算“不是玩家的”，下一把再验
         cn = self._name(self._u32(cls + self.NAME_OFF) or 0) if cls else ''
+        self._owner_checked = True
         self.owner_ok = False
         self._own.clear()              # 之前按错偏移判过的结论一并作废
         self._pc_cache.clear()
-        log_event(f'owner sanity failed: Instigator 0x{pawn:08X} -> class "{cn}", '
+        log_event(f'owner sanity failed 3x: last Instigator 0x{pawn:08X} -> class "{cn}", '
                   f'player-only filter disabled')
         return False
 
@@ -653,8 +672,16 @@ class Gow3Backend(BaseBackend):
             # 这个错误的“否”就永久粘住了（火焰喷射器补不到就是撞这儿）。
             if rec[0] or now - rec[2] < self.OWN_FAIL_TTL:
                 return rec[0]
+        if pawn:
+            pcls = self._u32(pawn + self.CLS_OFF)
+            if not pcls:
+                # 持有者的类指针已经读不出来了 = 换关卡时的半废对象。
+                # 这一把先当“不是玩家的”（不写它），但**不据此否定归属偏移**，
+                # 否则一次瞬时脏读就会把整个玩家专属过滤关掉。2 秒后自动重判。
+                self._own[obj] = (False, pawn, now)
+                return False
         if pawn and not self._owner_sanity(pawn):
-            v = True                      # 归属偏移不可信：退回老行为
+            v = True                      # 归属偏移连续不可信：退回老行为
         else:
             v = self._pawn_is_player(pawn)
         self._own[obj] = (v, pawn, now)
@@ -703,7 +730,14 @@ class Gow3Backend(BaseBackend):
         self._own = {}
         self._pc_cache = {}
         self._owner_checked = False
+        self._sanity_bad = 0
         self._usable_sig = None
+        # 玩家 controller / pawn 也是「这一局」的地址：回主菜单再进关卡后旧的已经废了。
+        # 不清掉的话 _fast_hold() 会拿着旧 controller 读到垃圾，然后一直返回 0，
+        # 手上那把永远进不了名单（换局后补子弹失效的直接原因之一）。
+        self._my_ctrl = None
+        self._my_pawn = None
+        self._learn_ts = 0.0
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
 
@@ -759,6 +793,14 @@ class Gow3Backend(BaseBackend):
         if getattr(self, 'cheat_active', False):
             self._fast_hold()          # 每拍：两个指针，拿到手上那把
             self._sweep()              # 内部限速，10 秒才兜底扫一小段
+        if self._want_rescan and time.time() >= self._quiet_until:
+            # 对象表刚整批换过（换关卡 / 回主菜单）：立刻整表重扫一次。
+            # 不做这一步就只能等游标慢慢转，二十多分钟才覆盖完一圈。
+            self._want_rescan = False
+            self.invalidate()
+            self._auto_rescan = True
+            log_event('level changed: weapon cache cleared, rescanning now')
+            return []
         inst = self._instances()
         if not inst:
             return []
@@ -771,6 +813,12 @@ class Gow3Backend(BaseBackend):
                 self._forget(obj)
             if len(bad) >= 3 and len(bad) * 2 >= len(inst):
                 log_event(f'rescan: {len(bad)}/{len(inst)} weapon objects gone')
+                self.invalidate()
+                self._auto_rescan = True
+                return []
+            if inst and not good:
+                # 一把都不剩：别等游标了，整表重扫
+                log_event(f'rescan: no weapon object survived ({len(bad)}/{len(inst)} gone)')
                 self.invalidate()
                 self._auto_rescan = True
                 return []
@@ -856,7 +904,7 @@ class Gow3Backend(BaseBackend):
             self._inst_ts = time.time()
         return out or self._inst
 
-    SWEEP_STEP = 1200            # 每轮沿游标扫多少个对象
+    SWEEP_STEP = 4000            # 每轮沿游标扫多少个对象
     SWEEP_TAIL = 600             # 每轮顺便看表尾多少项（新生成的对象通常追加在末尾）
     SWEEP_EVERY = 10.0           # 平时根本不扫：手上那把走 Pawn.Weapon，这里 10 秒兜底一次
 
@@ -900,21 +948,54 @@ class Gow3Backend(BaseBackend):
             log_event(f'sweep: +{added} weapon object(s)')
         return added
 
+    def _learn_my_ctrl(self, force=False):
+        """没认出玩家 controller 时，从缓存的武器反推一次。
+
+        回主菜单再进关卡之后 `_my_ctrl` 要么被 invalidate() 清掉、要么指向已释放的
+        旧 controller。这时候不能干等整表重扫：缓存里那几把玩家武器上的 Instigator
+        就是玩家 Pawn，挨个问一遍 `_pawn_is_player()` 就能把 controller 找回来
+        （几把枪 × 几个读，代价可以忽略）。找到了顺手把 _my_ctrl/_my_pawn 填上。
+        """
+        if not (self.inst_off and self.ctrl_off):
+            return False
+        now = time.time()
+        if not force and now - self._learn_ts < 2.0:
+            return False
+        self._learn_ts = now
+        for obj, _cname, _cls in self._inst:
+            pawn = self._u32(obj + self.inst_off)
+            if pawn and self._pawn_is_player(pawn):
+                return True
+        return False
+
     def _fast_hold(self):
         """把「玩家现在手上拿的那把」直接塞进缓存。
 
         捡枪时游戏会新建一个武器对象，它落在对象表的哪个格子是随机的：
-        游标一轮要扫十几万项（GOW2 一圈二十多秒），落在游标后面就得等那么久
-        才被 _sweep() 发现——这就是「刚捡起来要等一会儿才补」的原因。
+        逐项扫一圈要十几万次读，落在游标后面就得等很久才被 _sweep() 发现——
+        这就是「刚捡起来要等一会儿才补」的原因。
         这里换个更直接的问法：读 PlayerController.Pawn.Weapon，一次两个指针，
         捡枪后一拍（150ms）就知道手上是谁，顺便把它标成「玩家的」——
         这把枪是玩家 Pawn 的 Weapon 字段，已经是铁证，不用再靠 Instigator 猜。
         """
-        if not (self.weapon_off and self.pawn_off and self._my_ctrl):
+        if not (self.weapon_off and self.pawn_off):
             return 0
-        pawn = self._u32(self._my_ctrl + self.pawn_off)
-        if not pawn:
-            return 0
+        if not self._my_ctrl:
+            if not self._learn_my_ctrl():
+                return 0
+        pawn = self._u32(self._my_ctrl + self.pawn_off) if self._my_ctrl else 0
+        if not pawn or not self._pawn_is_player(pawn):
+            # 换关卡/回主菜单/复活后，旧 controller 地址作废，读出来的 Pawn 不成立。
+            # 扔掉旧指针，改从缓存武器反推；推不出来就等下一拍，绝不拿垃圾地址去写。
+            if self._my_ctrl:
+                log_event('player controller stale (level change?) -> re-learning')
+            self._my_ctrl = None
+            self._my_pawn = None
+            if not self._learn_my_ctrl(force=True):
+                return 0
+            pawn = self._u32(self._my_ctrl + self.pawn_off) if self._my_ctrl else 0
+            if not pawn:
+                return 0
         self._my_pawn = pawn
         obj = self._u32(pawn + self.weapon_off)
         if not obj:
@@ -1572,9 +1653,11 @@ class Worker(QThread):
                                 self.rowsReady.emit(rs)
                             if getattr(b, '_auto_rescan', False):
                                 b._auto_rescan = False
+                                n = len(b._instances(force=True) or [])
                                 self.logLine.emit(tr(
-                                    '检测到武器对象失效（估计换关卡了），已自动重扫',
-                                    'Weapon objects went stale (level change?) — rescanned automatically'))
+                                    f'武器对象失效（估计换关卡了），已自动重扫到 {n} 个',
+                                    f'Weapon objects went stale (level change?) — '
+                                    f'rescanned, {n} found'))
                 except Exception as exc:
                     self.logLine.emit(tr(f'读取异常：{exc}', f'Read error: {exc}'))
             self.msleep(150 if active else 320)

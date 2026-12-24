@@ -57,6 +57,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 连接时扫一次武器实例并缓存，平时每拍只读两个指针（`Controller.Pawn` → `Pawn.Weapon`）拿到手上那把。
 - 每轮写前先验类指针（地址被别的对象复用了就跳过这一条），并在对象总数突变（换关卡／读档）时静默 2.5 秒不写。
 - 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
+- 回主菜单再进关卡（整表换地址）：静默 2.5 秒后自动整表重扫，玩家 controller 失效也能自己重新认出来，
+  几秒内恢复补弹，不用断开重连。
 - 连上游戏就锁住左侧作品切换，避免两个面板同时往同一个进程写内存。
 - 断开连接 / 游戏退出 / 连接失败，所有开关自动复位成红色关闭。
 - 记住上次选的作品和界面语言，存在脚本同目录的 `GearsTrainer.json`。
@@ -229,6 +231,9 @@ Beyond that single switch:
 - Every write is gated by a class-pointer check (a reused address is skipped) and
   all writes pause for 2.5 s when the object count jumps (level change, reload).
 - If the game rebuilds the objects it notices and rescans, and says so in the log.
+- Back to the main menu and into a level again (whole table re-addressed): after a 2.5 s
+  write pause it does one full rescan and re-learns the player controller, so refill is back
+  within seconds — no need to disconnect and reconnect.
 - Connecting locks the game selector so two panels can never write at once.
 - Disconnect / game exit / failed connect resets every switch to off (red).
 - Remembers the last game and UI language in `GearsTrainer.json` next to the script.
