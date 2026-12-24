@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-25 r35'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-25 r36'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -399,6 +399,7 @@ class Gow3Backend(BaseBackend):
         self._my_pawn = None        # 玩家自己的 Pawn
         self._learn_ts = 0.0        # 上次「从缓存武器反推玩家 controller」的时刻
         self._want_rescan = False   # 对象表跳变后，等静默期过去就整表重扫一次
+        self._rescan_req_ts = 0.0   # 上次主动排重扫的时刻（限速用）
         # 无敌：血量字段 + 玩家自己的 Pawn 名单（整表重扫时顺手收集 Pawn 实例）
         self.health_off = None      # Pawn.Health（int）
         self.health_max_off = None  # Pawn.HealthMax（int）
@@ -814,6 +815,10 @@ class Gow3Backend(BaseBackend):
                               for _o, c in out[:4]) or '-'
             log_event(f'usable: {len(out)} player weapon(s) of {len(live)} tracked '
                       f'(owner filter {"on" if self.owner_ok else "off"}): {names}')
+        if not out and live and getattr(self, 'cheat_active', False):
+            # 缓存里明明有一堆武器对象，却一把都不归玩家：多半是上一个关卡的残骸
+            # （DLC 章节、读档后的新关卡）。排一次整表重扫，别拿着旧地址空转。
+            self._request_rescan('weapons cached but none belongs to the player')
         return out
 
     def invalidate(self):
@@ -824,6 +829,7 @@ class Gow3Backend(BaseBackend):
         self._ptrs = None
         self._inst_ts = 0.0
         self._scan_try = 0.0        # 允许下一轮立刻重扫，别被重扫冷却挡住
+        self._learn_ts = 0.0        # 允许下一轮立刻从缓存反推玩家控制器
         self.cancel = False
         self._snap = {}
         # 归属结论是按「具体地址 + 持有者」算的，地址整批换掉之后必须一起作废
@@ -1149,6 +1155,24 @@ class Gow3Backend(BaseBackend):
                 return True
         return False
 
+    def _request_rescan(self, reason):
+        """排一次整表重扫（限速，别每拍都排）。
+
+        什么情况下必须重扫：整份缓存已经和当前关卡对不上了（换关卡、读档、
+        回主菜单再进、玩 DLC 章节）。对象总数跳变那条路只在跳变 >2000 时才触发，
+        两个关卡对象数相近时它就哑了——2026-12-25 玩 DLC 就是这么失效的。
+        这里给一个更“语义化”的触发点：连玩家控制器都反推不出来，说明缓存里的
+        枪一把都不是这个关卡的，重扫立刻排上。
+        """
+        now = time.time()
+        if now - self._rescan_req_ts < 6.0:
+            return False
+        self._rescan_req_ts = now
+        self._want_rescan = True
+        self._quiet_until = min(self._quiet_until, now)     # 立刻生效，不用等静默期
+        log_event(f'rescan requested: {reason}')
+        return True
+
     def _fast_hold(self):
         """把「玩家现在手上拿的那把」直接塞进缓存。
 
@@ -1173,6 +1197,10 @@ class Gow3Backend(BaseBackend):
             self._my_ctrl = None
             self._my_pawn = None
             if not self._learn_my_ctrl(force=True):
+                # 反推也失败 = 缓存里那些枪全是旧关卡的残骸，怎么问都问不出玩家。
+                # 不在这里排重扫的话，就会一直拿着旧对象空转（2026-12-25 玩 DLC 时
+                # 就是这个状态：日志里 0 player weapon(s) of 2 tracked，一直不重扫）。
+                self._request_rescan('no player controller after level change')
                 return 0
             pawn = self._u32(self._my_ctrl + self.pawn_off) if self._my_ctrl else 0
             if not pawn:

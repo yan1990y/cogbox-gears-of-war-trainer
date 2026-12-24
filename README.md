@@ -102,6 +102,10 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 换关卡导致对象重建时能自己发现，并自动重扫（日志会写一行）。
 - 回主菜单再进关卡（整表换地址）：静默 2.5 秒后自动整表重扫，玩家 controller 失效也能自己重新认出来，
   几秒内恢复补弹，不用断开重连。
+- **玩 DLC 章节 / 读档后对象数变化不足 2000 时**，那条「总数突变」的触发会哑掉（2026-12-25 玩 DLC
+  就是这样失效的：日志里 `0 player weapon(s) of 2 tracked` 一直不重扫）。现在补了两条语义化触发：
+  ① 玩家 controller 失效、从缓存的枪也反推不出玩家 → 立刻排整表重扫；
+  ② 缓存里明明有一堆武器、却一把都不归玩家 → 同样排重扫。两条都限速 6 秒一次，不会反复扫。
 - 连上游戏就锁住左侧作品切换（其它作品的条目直接置灰、点不动），避免两个面板同时往同一个进程写内存。
 - 断开连接 / 游戏退出 / 连接失败，所有开关自动复位成红色关闭。
 - 记住上次选的作品和界面语言，存在脚本同目录的 `GearsTrainer.json`。
@@ -339,6 +343,12 @@ Beyond that single switch:
 - Back to the main menu and into a level again (whole table re-addressed): after a 2.5 s
   write pause it does one full rescan and re-learns the player controller, so refill is back
   within seconds — no need to disconnect and reconnect.
+- **DLC chapters / reloads whose object count changes by less than 2000** slip past that
+  "count jump" trigger (that is how it broke in a DLC chapter on 2026-12-25: the log sat at
+  `0 player weapon(s) of 2 tracked` and never rescanned). Two semantic triggers were added:
+  (1) the player controller went stale *and* the cached weapons can no longer point at the
+  player → queue a full rescan immediately; (2) the cache still holds weapons but none of them
+  belongs to the player → also queue a rescan. Both are rate-limited to once every 6 s.
 - Connecting locks the game selector (the other entries are greyed out and can't be clicked),
   so two panels can never write at once.
 - Disconnect / game exit / failed connect resets every switch to off (red).
