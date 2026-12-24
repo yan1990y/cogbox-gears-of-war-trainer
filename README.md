@@ -30,6 +30,7 @@ Not affiliated with COGBox or Xbox Game Studios.
 | 功能 | 战争机器 2 | 战争机器 3 | 审判 |
 | --- | --- | --- | --- |
 | 无限子弹：已用清零 + 备弹补到该枪上限（手雷补到 4 颗） | ✅ | ✅ | ✅ |
+| 无敌：只把玩家自己的血量钉回上限（步行 / 骑载具都算） | ✅ | ✅ | ✅ |
 | 游戏原生「无限备弹」标志 | —（该作没有这个位） | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
 > 以前的「数值冻结」按钮已经删掉：补满本身就在做同一件事而且更彻底（冻结只是把“已用”钉在
@@ -46,6 +47,19 @@ Not affiliated with COGBox or Xbox Game Studios.
 - 2 代：Lancer 500（50）、手枪 120（12）、霰弹 31（8）、狙击 23（1）、手雷 3（HUD 3+1=4 颗）
 - 审判：Lancer 360（60）、手枪 72（12）、霰弹 31（8）、手雷 3；偏移不写死，连接时从属性表解析
   （实测 `+0x424` / `+0x420`）
+
+**无敌**是第二个开关，只保护玩家自己那一两个 Pawn：
+
+- 每 150 ms 读一次血量，掉到上限以下就写回上限（只抬不降）；已经死了（血量 ≤ 0）一个字节都不写，
+  交给游戏正常流程，不会出现“尸体站起来”。
+- 为什么写回上限、而不是写个很大的数：血条、受击红屏、脚本判定全都是拿 `Health` / `HealthMax`
+  算的，改上限会把 HUD 和剧情判断一起搞乱；每拍抬回上限等价于“这一下打空了”，肉眼就是血条不动。
+- 为什么不用 `bCanBeDamaged = false`：那会把“必须受伤”的脚本段（处决、剧情杀）一并挡掉，容易卡关。
+- 骑载具时玩家本体不挂在 `Controller.Pawn` 上（那里读出来是 0），所以目标是用两条链找的：
+  ① `Pawn.Controller` 是玩家控制器的（骑 Reaver 时是那个座位 `GearWeaponPawn`）；
+  ② 再沿 `Actor.Owner` / `Instigator` 补两圈（实测 `Marcus.Owner` = 玩家座位 Pawn，
+  玩家骑的那台 `Vehicle_RideReaver` 的 `Instigator` = `Marcus`）。
+- 队友（Dom 等，控制器是 AI）和敌人的 Pawn 不在名单里，一个字节都不碰。
 
 除了那个作弊开关，界面本身还有这些行为：
 
@@ -111,6 +125,8 @@ Not affiliated with COGBox or Xbox Game Studios.
 | `WeaponMaxSpareAmmo`（备弹上限，float） | `+0x41C` | `+0x3C0` | `+0x424`（连接时解析） |
 | `InitialMagazines`（常数，只读不写） | `+0x4B0` | — | 连接时解析 |
 | 原生无限备弹位 | 无 | `+0x2C4` bit23 | `+0x2C8` bit21 |
+| `Health` / `HealthMax`（无敌，int） | `+0x2B4` / `+0x2B8` | 连接时解析 | 连接时解析 |
+| `Actor.Owner`（骑载具时串玩家本体，int） | `+0x98` | 连接时解析 | 连接时解析 |
 
 对象结构（三代通用）：`Outer +40`、`FName +44`、`Class +52`、`Next +60`、`SuperStruct +64`、
 `Children +68`、属性偏移 `+84`、bool 掩码 `+104`。
@@ -194,6 +210,7 @@ worker thread, so walking a couple hundred thousand objects never freezes the UI
 | Feature | GOW2 | GOW3 | GOWJ |
 | --- | --- | --- | --- |
 | Infinite ammo: zero rounds-used + reserve up to the weapon's cap (grenades to 4) | ✅ | ✅ | ✅ |
+| God mode: pins only the player's own health back to max (on foot or riding) | ✅ | ✅ | ✅ |
 | Native "infinite spare ammo" flag | — (no such field) | ✅ `+0x2C4 bit23` | ✅ `+0x2C8 bit21` |
 
 > The old "freeze the count" switch is gone on purpose: refill already does the same thing and
@@ -216,6 +233,24 @@ Measured:
 - Judgment: Lancer 360 (60), pistol 72 (12), shotgun 31 (8), grenade 3; offsets are not
   hardcoded — resolved from its property table (`+0x424` / `+0x420` measured). If the
   field is missing, it falls back to the largest reserve seen since connecting.
+
+**God mode** is the second switch, and it covers only the player's own pawns:
+
+- Every 150 ms it reads health and writes it back to max whenever it dropped below max
+  (raise-only). If health is already ≤ 0 (dead) it writes nothing at all, so the normal death
+  flow still runs — corpses never stand up.
+- Why max instead of a huge number: the health bar, the red damage vignette and script
+  conditions are all computed from `Health` / `HealthMax`. Raising the max would break the HUD
+  and scripted checks, while topping health back up every frame is exactly "that hit did
+  nothing" — the bar simply doesn't move.
+- Why not `bCanBeDamaged = false`: that would also block the scripted segments that *require*
+  damage (executions, scripted deaths) and can soft-lock a level.
+- While riding a vehicle the player's body is not reachable through `Controller.Pawn`
+  (it reads 0), so targets are gathered along two links: ① every pawn whose `Pawn.Controller`
+  is the player controller (riding a Reaver this is the seat `GearWeaponPawn`), then
+  ② two rounds of `Actor.Owner` / `Instigator` expansion (measured: `Marcus.Owner` = the
+  player's seat pawn, and the player's `Vehicle_RideReaver.Instigator` = `Marcus`).
+- Teammates (Dom et al., AI controllers) and enemy pawns are never in the list — not one byte.
 
 Beyond that single switch:
 
@@ -299,6 +334,8 @@ build or TU needs new slots.**
 | `WeaponMaxSpareAmmo` (reserve cap, float) | `+0x41C` | `+0x3C0` | resolved (used if present) |
 | `InitialMagazines` (constant, read-only) | `+0x4B0` | — | resolved |
 | native infinite flag | none | `+0x2C4` bit23 | `+0x2C8` bit21 |
+| `Health` / `HealthMax` (god mode, int) | `+0x2B4` / `+0x2B8` | resolved | resolved |
+| `Actor.Owner` (links body ↔ vehicle when riding, int) | `+0x98` | resolved | resolved |
 
 Object layout (all three): `Outer +40`, `FName +44`, `Class +52`, `Next +60`,
 `SuperStruct +64`, `Children +68`, property offset `+84`, bool mask `+104`.

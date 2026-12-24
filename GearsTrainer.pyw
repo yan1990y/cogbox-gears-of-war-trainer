@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r28'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r29'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -228,6 +228,10 @@ class BaseBackend:
     # 冻结只是同一件事的一半，留着反而让人以为要开两个。
     refill_label = '无限子弹\n只补玩家手上的枪：弹匣归零已用、备弹推到上限'
     refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up'
+    # 无敌：只把玩家自己那几个 Pawn 的血量钉回上限，敌人的一个字节都不碰
+    has_god = False             # 连接时在属性表里找到 Health / HealthMax 才置 True
+    god_label = '无敌\n只护玩家自己：血掉多少补回多少，敌人和队友一个字节都不碰'
+    god_label_en = 'God mode\nPlayer pawns only: health is topped back up, enemies untouched'
 
     def __init__(self):
         self.proc = None
@@ -391,6 +395,15 @@ class Gow3Backend(BaseBackend):
         self._my_pawn = None        # 玩家自己的 Pawn
         self._learn_ts = 0.0        # 上次「从缓存武器反推玩家 controller」的时刻
         self._want_rescan = False   # 对象表跳变后，等静默期过去就整表重扫一次
+        # 无敌：血量字段 + 玩家自己的 Pawn 名单（整表重扫时顺手收集 Pawn 实例）
+        self.health_off = None      # Pawn.Health（int）
+        self.health_max_off = None  # Pawn.HealthMax（int）
+        self.owner_link_off = None  # Actor.Owner：串玩家本体 / 载具用
+        self._pawns = []            # [(obj, 类名, 类指针)]
+        self._god_list = []         # 上一次算出来的玩家 Pawn 地址（1 秒有效）
+        self._god_ts = 0.0
+        self._pcls_cache = {}       # 类指针 -> 是不是 Pawn 子类
+        self._cd_cache = {}         # 类指针 -> 类名（Pawn 显示用）
 
     def _rd(self, addr, n):
         return self.proc.read(self.GUEST + addr, n)
@@ -577,6 +590,50 @@ class Gow3Backend(BaseBackend):
         self.weapon_off, self.pawn_off = wpn, pwn
         self.pawn_cls = pawn_cls          # 校验归属时用：持有者得真是 Pawn 的子类
         self.owner_ok = bool(inst and ctrl)
+
+        # 无敌要用的血量字段：同样的办法按名字在属性表里找，Outer 必须在 Pawn 谱系上。
+        # 2 代实测 Health +0x2B4 / HealthMax +0x2B8（IntProperty），但绝不写死。
+        hp = hm = None
+        hdepth = mdepth = -1
+        for obj, nidx, _cls, _cn in meta['objs']:
+            nm = self._name(nidx)
+            if nm not in ('Health', 'HealthMax'):
+                continue
+            outer = self._u32(obj + self.OUTER_OFF)
+            if outer not in ph:
+                continue
+            off = self._u32(obj + self.PROP_OFF)
+            if not off:
+                continue
+            depth = ph[outer]
+            if nm == 'Health' and depth > hdepth:
+                hp, hdepth = off, depth
+            elif nm == 'HealthMax' and depth > mdepth:
+                hm, mdepth = off, depth
+        self.health_off, self.health_max_off = hp, hm
+        self.has_god = bool(hp and hm)
+        if self.has_god:
+            log_event(f'god: Health +0x{hp:X}, HealthMax +0x{hm:X} '
+                      f'(player pawns only; enemies untouched)')
+
+        # Actor.Owner：骑载具时它是「谁生成的我」——玩家座位 Pawn 的 Owner 是玩家控制器，
+        # 玩家本体（Marcus）的 Owner 又是那个座位 Pawn。无敌靠这条链把本体和载具串起来。
+        act_cls = meta['classes'].get('Actor')
+        ah = self._hier(act_cls) if act_cls else {}
+        own_off, odepth = None, -1
+        if ah:
+            for obj, nidx, _cls, _cn in meta['objs']:
+                if self._name(nidx) != 'Owner':
+                    continue
+                outer = self._u32(obj + self.OUTER_OFF)
+                if outer not in ah:
+                    continue
+                off = self._u32(obj + self.PROP_OFF)
+                if off and ah[outer] > odepth:
+                    own_off, odepth = off, ah[outer]
+        self.owner_link_off = own_off
+        if own_off:
+            log_event(f'god: Actor.Owner +0x{own_off:X} (骑载具时用来串玩家本体/载具)')
         if self.owner_ok:
             held = (f', Pawn.Weapon +0x{wpn:X} / Controller.Pawn +0x{pwn:X}'
                     if (wpn and pwn) else ', Pawn.Weapon unresolved (sweep only)')
@@ -586,6 +643,15 @@ class Gow3Backend(BaseBackend):
             log_event(f'owner: unresolved (Instigator={inst}, Controller={ctrl}) '
                       f'- falling back to weapon class names')
         return self.owner_ok
+
+    def _ctrl_is_player(self, ctrl):
+        """这个 Controller 指针是不是玩家控制器（按类名判：GearPC_xxx / *PlayerController）。"""
+        if not ctrl:
+            return False
+        ccls = self._u32(ctrl + self.CLS_OFF)
+        cn = self._name(self._u32(ccls + self.NAME_OFF) or 0) if ccls else ''
+        low = cn.split('_')[0].lower()
+        return bool(cn) and (low.endswith('pc') or 'playercontroller' in low)
 
     def _pawn_is_player(self, pawn):
         """这个 Pawn 是不是玩家操控的：看它的 Controller 的类名。
@@ -599,15 +665,10 @@ class Gow3Backend(BaseBackend):
         rec = self._pc_cache.get(pawn)
         if rec is not None and rec[0] == ctrl:
             return rec[1]
-        v = False
-        if ctrl:
-            ccls = self._u32(ctrl + self.CLS_OFF)
-            cn = self._name(self._u32(ccls + self.NAME_OFF) or 0) if ccls else ''
-            low = cn.split('_')[0].lower()
-            v = low.endswith('pc') or 'playercontroller' in low
-            if v:
-                self._my_ctrl, self._my_pawn = ctrl, pawn
-                log_event(f'pawn 0x{pawn:08X}: controller {cn} -> player')
+        v = self._ctrl_is_player(ctrl)
+        if v:
+            self._my_ctrl, self._my_pawn = ctrl, pawn
+            log_event(f'pawn 0x{pawn:08X}: controller -> player')
         self._pc_cache[pawn] = (ctrl, v)
         return v
 
@@ -738,6 +799,8 @@ class Gow3Backend(BaseBackend):
         self._my_ctrl = None
         self._my_pawn = None
         self._learn_ts = 0.0
+        self._pawns = []            # Pawn 名单同样是「这一局」的地址，一起作废
+        self._god_list, self._god_ts = [], 0.0
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
 
@@ -759,6 +822,11 @@ class Gow3Backend(BaseBackend):
         self.inst_off = self.ctrl_off = None
         self.pawn_cls = None
         self.owner_ok = False
+        self.has_god = False
+        self.health_off = self.health_max_off = None
+        self.owner_link_off = None
+        self._pawns = []
+        self._god_list, self._god_ts = [], 0.0
 
     def _forget(self, obj):
         """只丢掉失效的那一个对象，其余继续用。玩家扔枪走这条路，不需要重扫。"""
@@ -880,6 +948,60 @@ class Gow3Backend(BaseBackend):
             return None
         return obj, cname, cls
 
+    def _cls_is_pawn(self, cls):
+        """类指针是不是 Pawn 的子类（super 链能走到 Pawn）。按类缓存，类复用率极高。"""
+        if not self.pawn_cls:
+            return False
+        cache = self._pcls_cache
+        v = cache.get(cls)
+        if v is not None:
+            return v
+        c, v = cls, False
+        for _ in range(14):
+            if not c:
+                break
+            if c == self.pawn_cls:
+                v = True
+                break
+            c = self._u32(c + self.SUPER_OFF)
+        cache[cls] = v
+        return v
+
+    def _cls_display(self, cls):
+        """类指针 -> 类名（Pawn 名单显示用）。"""
+        cache = self._cd_cache
+        v = cache.get(cls)
+        if v is None:
+            v = self._name(self._u32(cls + self.NAME_OFF) or 0)
+            cache[cls] = v
+        return v
+
+    def _scan_obj2(self, obj):
+        """一次读，同时判「武器实例」和「Pawn 实例」。
+
+        无敌需要知道场上有哪些 Pawn 实例（骑载具时 Controller.Pawn 是 0，
+        玩家的 Pawn 挂不上玩家控制器，只能反过来枚举 Pawn 再验它的 Controller）。
+        既然全量扫已经把每个对象的名字/类都读进手里了，两件事就别各扫一遍。
+        """
+        if not obj:
+            return None, None
+        head = self._rd(obj + self.NAME_OFF, 12)
+        if not head or len(head) != 12:
+            return None, None
+        cls = int.from_bytes(head[8:12], 'big')
+        if not cls:
+            return None, None
+        if self._name(int.from_bytes(head[0:4], 'big')).startswith('Default__'):
+            return None, None
+        w = None
+        cname = self._weapon_cls(cls)
+        if cname:
+            w = (obj, cname, cls)
+        p = None
+        if self._cls_is_pawn(cls):
+            p = (obj, self._cls_display(cls), cls)
+        return w, p
+
     def _instances(self, force=False):
         """连接时全量扫一次，之后一直复用；只有连接失效/整批失效才重新遍历。"""
         if self._inst and not force:
@@ -891,13 +1013,18 @@ class Gow3Backend(BaseBackend):
         ptrs, _count = self._obj_table()
         if not ptrs:
             return self._inst
-        out = []
+        out, pawns = [], []
         for obj in ptrs:
             if self.cancel:      # 取消连接 / 关窗口：放弃这次扫描
                 return self._inst
-            it = self._scan_obj(obj)
-            if it:
-                out.append(it)
+            w, p = self._scan_obj2(obj)
+            if w:
+                out.append(w)
+            if p:
+                pawns.append(p)
+        self._pawns = pawns
+        if pawns:
+            log_event(f'scan: {len(out)} weapon object(s), {len(pawns)} pawn object(s)')
         if out:
             self._inst = out
             self._inst_set = {it[0] for it in out}
@@ -1013,6 +1140,80 @@ class Gow3Backend(BaseBackend):
         self._inst_set.add(obj)
         log_event(f'held weapon 0x{obj:08X} {it[1]} -> tracked (Pawn.Weapon)')
         return 1
+
+    # ---------------- 无敌 ----------------
+    def _god_pawns(self):
+        """玩家自己那几个 Pawn 的地址（1 秒算一次，别每拍全表问一遍）。
+
+        两条来路：
+        ① Pawn.Weapon 链上认出来的 _my_pawn —— 步行时这就是玩家本体；
+        ② 整表扫时收集的 Pawn 名单里，Controller 是玩家控制器的那些 —— 骑载具时
+           Controller.Pawn 读出来是 0，玩家本体挂不上控制器，但「这个人的 Pawn」
+           身上带着玩家控制器，反着查就能找到（实测骑 Reaver 时是 GearWeaponPawn）。
+        队友的控制器是 AI，第 ② 条不会命中，所以不会顺手把 Dom 做成无敌。
+        """
+        now = time.time()
+        if self._god_list and now - self._god_ts < 1.0:
+            return self._god_list
+        out, seen = [], set()
+        p = self._my_pawn
+        if p:
+            out.append(p)
+            seen.add(p)
+        for obj, _cn, _cls in list(self._pawns):
+            if obj in seen:
+                continue
+            hit = self._pawn_is_player(obj)
+            # 座位 Pawn 的 Controller 有时读不出来，但它的 Owner 本身就是玩家控制器
+            if not hit and self.owner_link_off:
+                hit = self._ctrl_is_player(self._u32(obj + self.owner_link_off))
+            if hit:
+                out.append(obj)
+                seen.add(obj)
+        # 沿着 Owner / Instigator 链补两圈：骑载具时玩家本体挂在座位 Pawn 名下
+        # （Marcus.Owner = 玩家座位 Pawn），玩家骑的那台车又反过来以本体为 Instigator。
+        if self.owner_link_off or self.inst_off:
+            for _ in range(2):
+                more = []
+                for obj, _cn, _cls in list(self._pawns):
+                    if obj in seen:
+                        continue
+                    if self.owner_link_off and self._u32(obj + self.owner_link_off) in seen:
+                        more.append(obj)
+                    elif self.inst_off and self._u32(obj + self.inst_off) in seen:
+                        more.append(obj)
+                if not more:
+                    break
+                for obj in more:
+                    out.append(obj)
+                    seen.add(obj)
+        self._god_list, self._god_ts = out, now
+        return out
+
+    def god_apply(self):
+        """把玩家 Pawn 的血量钉回上限：只抬不降，已经死了的不复活。
+
+        为什么是「抬到上限」而不是「写个很大的数」：血量条、受击红屏、脚本判定
+        全都是拿 Health / HealthMax 算的，改上限会让 HUD 和剧情判断一起乱；
+        每拍抬回上限则等价于「这一下打空了」，肉眼就是血条不动。
+        也不是写 bCanBeDamaged=False：那会把「必须受伤」的脚本段（处决、剧情杀）
+        一并挡掉，容易卡关。死了（Health<=0）就一个字节都不写，交给游戏正常流程。
+        """
+        if not (self.health_off and self.health_max_off):
+            return 0
+        if not self._churn_gate():
+            return 0
+        n = 0
+        for pawn in self._god_pawns():
+            hp = self._u32(pawn + self.health_off)
+            hm = self._u32(pawn + self.health_max_off)
+            if hp is None or hm is None:
+                continue
+            if hp <= 0 or hm <= 0 or hm > 100000 or hp >= hm:
+                continue
+            if self._w32(pawn, self.health_off, hm, 'god'):
+                n += 1
+        return n
 
     def _read_ammo(self, obj):
         raw = self._rd(obj + self.USED_OFF, 12)
@@ -1573,6 +1774,7 @@ class Worker(QThread):
         self._cmds = deque()
         self._stop = False
         self.refill = False         # 唯一的作弊开关：无限子弹（补满）
+        self.god = False            # 无敌：只钉玩家自己的血量
         self.native_on = False
         self.visible = True
         self.last_reason = ''       # 断开/失败的原因，给界面决定提示文案
@@ -1593,10 +1795,11 @@ class Worker(QThread):
     def do_native(self, on):
         self._push('native', on)
 
-    def set_modes(self, _unused, refill):
-        """_unused 是历史参数（原来第一个是数值冻结），留着只是不想改所有调用点。"""
+    def set_modes(self, refill, god):
+        """两个作弊开关的状态由界面推过来（无限子弹 / 无敌）。"""
         with self._lock:
-            self.refill = refill
+            self.refill = bool(refill)
+            self.god = bool(god)
 
     def stop(self):
         self._stop = True
@@ -1623,7 +1826,7 @@ class Worker(QThread):
                 cmd = self._take()
 
             b = self.backend
-            active = self.refill
+            active = self.refill or self.god
             if b.proc:
                 now = time.time()
                 if now - last_alive > 1.0:
@@ -1644,6 +1847,8 @@ class Worker(QThread):
                         b.cheat_active = bool(self.refill)
                         if self.refill:
                             b.refill()
+                        if self.god:
+                            b.god_apply()
                         # 表格只在对着这个游戏面板、或开关生效时才刷新；
                         # 但面板不在前台（最小化/切到游戏）也要低频读一次，让换关卡的失效能在后台被发现
                         if active or now - last_rows > (1.0 if self.visible else 2.0):
@@ -1667,6 +1872,7 @@ class Worker(QThread):
         b = self.backend
         if kind == 'connect':
             self.refill = False
+            self.god = False
             self.native_on = False       # 新连接一律从“无作弊”状态开始
             ok = b.connect()
             if not ok:
@@ -1701,6 +1907,7 @@ class Worker(QThread):
                 self.native_on = False
             b.disconnect()
             self.refill = False
+            self.god = False
             self.last_reason = 'disconnect'
             log_event('disconnected')
             self.stateChanged.emit(False, 0)
@@ -1781,6 +1988,11 @@ class GamePanel(QWidget):
         self.chk_refill.toggled.connect(self.on_refill)
         g.addWidget(self.chk_refill, 0, 0, 1, 3)
 
+        # 无敌：血量字段是连上游戏后在属性表里解析出来的，没解析到就不给点
+        self.chk_god = ToggleButton('')
+        self.chk_god.toggled.connect(self.on_god)
+        g.addWidget(self.chk_god, 1, 0, 1, 3)
+
         # 只有真正有可用原生位的作品才建这个按钮；没有就完全不建
         self._grid = g
         self.chk_native = None
@@ -1813,6 +2025,7 @@ class GamePanel(QWidget):
         self._box.setTitle(tr('弹药（点一下切换，绿=开 红=关）',
                               'Ammo (click to toggle — green = on, red = off)'))
         self.chk_refill.setText(tr(self.backend.refill_label, self.backend.refill_label_en))
+        self.chk_god.setText(tr(self.backend.god_label, self.backend.god_label_en))
         if self.chk_native is not None:
             self.chk_native.setText(self.backend.native_text())
         self._refresh_connect()
@@ -1876,7 +2089,7 @@ class GamePanel(QWidget):
         if want and self.chk_native is None:
             self.chk_native = ToggleButton(self.backend.native_text())
             self.chk_native.toggled.connect(self.on_native)
-            self._grid.addWidget(self.chk_native, 1, 0, 1, 3)
+            self._grid.addWidget(self.chk_native, 2, 0, 1, 3)
             self.chk_native._restyle(False)
             self.chk_native.setEnabled(self.connected and self.backend.implemented)
         elif not want and self.chk_native is not None:
@@ -1887,6 +2100,7 @@ class GamePanel(QWidget):
 
     def set_controls_enabled(self, on):
         self.chk_refill.setEnabled(on and self.backend.implemented)
+        self.chk_god.setEnabled(on and self.backend.implemented and self.backend.has_god)
         if self.chk_native is not None:
             self.chk_native.setEnabled(on and self.backend.implemented)
         self.btn_connect.setEnabled(True)
@@ -1927,7 +2141,7 @@ class GamePanel(QWidget):
 
     def reset_toggles(self):
         """断开/游戏退出/连接失败时，把所有作弊开关复位成红色。"""
-        for w in (self.chk_refill, self.chk_native):
+        for w in (self.chk_refill, self.chk_god, self.chk_native):
             if w is None:
                 continue
             # 屏蔽 toggled 是为了不触发“写内存”的槽函数，但颜色是靠 toggled 驱动的，
@@ -1972,9 +2186,15 @@ class GamePanel(QWidget):
 
     def on_refill(self, state):
         on = bool(state) and self.connected
-        self.worker.set_modes(False, on)          # 只剩这一个开关：开=一直满
+        self.worker.set_modes(on, self.chk_god.isChecked() and self.connected)
         self.say(tr('无限子弹已开启', 'Infinite ammo on') if on
                  else tr('无限子弹已关闭', 'Infinite ammo off'))
+
+    def on_god(self, state):
+        on = bool(state) and self.connected
+        self.worker.set_modes(self.chk_refill.isChecked() and self.connected, on)
+        self.say(tr('无敌已开启（只保护玩家自己）', 'God mode on (player pawns only)') if on
+                 else tr('无敌已关闭', 'God mode off'))
 
     def on_native(self, state):
         if self.connected:
@@ -2092,14 +2312,14 @@ class MainWindow(QMainWindow):
         head.addWidget(self.btn_about)
         outer.addLayout(head)
 
-        sub = QLabel(tr('只改弹药，不碰血量／位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
-                        'Ammo only — no health, position, damage or code patching. '
+        sub = QLabel(tr('只改弹药和玩家自己的血量，不碰位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
+                        'Ammo and the player\'s own health only — no position, damage or code patching. '
                         'Memory work runs on a background thread, so the UI stays smooth.'))
         sub.setObjectName('sub')
         sub.setWordWrap(True)
         outer.addWidget(sub)
-        self._reg(sub, '只改弹药，不碰血量／位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
-                 'Ammo only — no health, position, damage or code patching. '
+        self._reg(sub, '只改弹药和玩家自己的血量，不碰位置／伤害／代码段；内存操作跑在后台线程，界面不卡',
+                 'Ammo and the player\'s own health only — no position, damage or code patching. '
                  'Memory work runs on a background thread, so the UI stays smooth.')
 
         split = QSplitter()
@@ -2141,11 +2361,11 @@ class MainWindow(QMainWindow):
 
     def _set_tip(self):
         self._tip.setText(tr(
-            '只改弹药。2 代 / 审判的弹药字段在连接时按各自的对象属性表识别，'
+            '只改弹药和玩家自己的血量。2 代 / 审判的字段在连接时按各自的对象属性表识别，'
             '识别不到就直接报错、不会往猜出来的地址写；关闭窗口不影响已置上的标志位。',
-            'Ammo only. For Gears 2 / Judgment the field offsets are resolved from each '
-            "game's own property table on connect; if they can't be found the app refuses "
-            'instead of writing to a guessed address. Closing the window keeps flags set.'))
+            'Ammo and the player\'s own health only. For Gears 2 / Judgment the field offsets '
+            "are resolved from each game's own property table on connect; if they can't be found "
+            'the app refuses instead of writing to a guessed address. Closing the window keeps flags set.'))
 
     def _fill_game_list(self):
         for i, g in enumerate(GAMES):
@@ -2178,7 +2398,7 @@ class MainWindow(QMainWindow):
             f"v{APP_VERSION}<br><br>"
             f"{tr('开发者', 'Developer')}: <b>{AUTHOR}</b><br>"
             f"GitHub: <a href='{REPO_URL}'>{REPO_URL}</a><br><br>"
-            f"{tr('只改弹药数值，不动代码段。', 'Changes ammo values only, never patches code.')}<br>"
+            f"{tr('只改弹药数值和玩家自己的血量，不动代码段。', 'Changes ammo and the player\'s own health — never patches code.')}<br>"
             f"{tr('仅支持单机，不支持合作模式。', 'Single-player only — co-op is not supported.')}")
 
     def on_row_changed(self, row):
