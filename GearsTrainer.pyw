@@ -21,8 +21,8 @@ import threading
 import time
 from collections import deque
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QFontDatabase, QIcon
+from PyQt6.QtCore import Qt, QThread, QTimer, QEvent, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFont, QFontDatabase, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r33'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r34'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -2432,6 +2432,7 @@ class MainWindow(QMainWindow):
         self._fill_game_list()
 
         self.list.currentRowChanged.connect(self.on_row_changed)
+        self.list.viewport().installEventFilter(self)
         keys = [g['key'] for g in GAMES]
         self.list.setCurrentRow(keys.index(LAST_GAME) if LAST_GAME in keys else 1)
         split.addWidget(self.list)
@@ -2481,6 +2482,7 @@ class MainWindow(QMainWindow):
         self._set_tip()
         for panel in self.panels.values():
             panel.apply_lang()
+        self._apply_row_lock()      # 切语言会重置提示文字，锁定的置灰/提示要再刷一次
 
     # ---------------- 关于 ----------------
     def show_about(self):
@@ -2493,33 +2495,62 @@ class MainWindow(QMainWindow):
             f"{tr('只改弹药数值和玩家自己的血量，不动代码段。', 'Changes ammo and the player\'s own health — never patches code.')}<br>"
             f"{tr('仅支持单机，不支持合作模式。', 'Single-player only — co-op is not supported.')}")
 
-    def _apply_row_lock(self):
-        """连着游戏时，把左侧其它作品条目直接设成「点不动」。
-
-        只靠 currentRowChanged 里「钉回选中行」是不够的：QListWidget 收到鼠标点击后是
-        先发信号、后提交自己的选中状态，提交那一下并不保证再发一次信号，于是会出现
-        「页面没换、高亮却跑到另一个作品」。把条目本身禁掉，点击根本走不到选中这一步。
-        """
+    def _list_locked(self):
         cur = self.stack.currentIndex()
         panel = self.stack.widget(cur) if cur >= 0 else None
-        locked = bool(panel is not None and panel.is_locked())
+        return bool(panel is not None and panel.is_locked())
+
+    def _apply_row_lock(self):
+        """连着游戏时，让左侧其它作品「点不动」，但不许动选中态。
+
+        走过的两条弯路：
+        1) 只在 currentRowChanged 里把选中行钉回去 —— QListWidget 是先发信号、后提交
+           自己的选中状态，提交那一下不会再发信号，于是页面没换、高亮却跑了。
+        2) 把其它条目 setFlags(禁用) —— 点击确实被挡住了，但点一个禁用条目会让列表
+           的选中/高亮被重画掉，当前作品反而看不出来在哪一页。
+        现在的做法：条目照常可用，只把非当前条目的文字调暗做提示；真正拦点击靠
+        viewport 上的事件过滤器（eventFilter），鼠标事件压根不送到列表，选中态原封不动。
+        """
+        cur = self.stack.currentIndex()
+        locked = self._list_locked()
+        grey = QBrush(QColor('#6b7280'))
         for i in range(self.list.count()):
             item = self.list.item(i)
             if item is None:
                 continue
             flags = item.flags()
+            item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
             if locked and i != cur:
-                item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
+                item.setForeground(grey)
+                item.setToolTip(tr('已连接游戏：先点「断开」才能切换作品。',
+                                   'Connected: click "Disconnect" before switching games.'))
             else:
-                item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
+                item.setForeground(QBrush())
+                item.setToolTip('')
         if not hasattr(self, '_tip'):
             return
         if locked:
             self._tip.setText(tr(
-                '已连接：左侧其它作品暂时点不动（条目前提是先断开），先点「断开」再切换。',
+                '已连接：左侧其它作品暂时点不动，先点「断开」再切换。',
                 'Connected — the other games in the list are locked. Click "Disconnect" first.'))
         else:
             self._set_tip()
+
+    def eventFilter(self, obj, ev):
+        """锁定时把「点向其它作品」的鼠标事件直接吃掉，选中高亮一点都不会变。"""
+        try:
+            if obj is self.list.viewport() and self._list_locked():
+                t = ev.type()
+                if t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                         QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove):
+                    if t == QEvent.Type.MouseMove and ev.buttons() == Qt.MouseButton.NoButton:
+                        return super().eventFilter(obj, ev)
+                    idx = self.list.indexAt(ev.position().toPoint())
+                    if (not idx.isValid()) or idx.row() != self.list.currentRow():
+                        return True      # 吞掉：这一下既不改选中，也不改页面
+        except Exception:
+            pass
+        return super().eventFilter(obj, ev)
 
     def _select_row(self, row):
         """把左侧列表的选中行钉回 row，且绝不触发 on_row_changed。"""
