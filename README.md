@@ -53,6 +53,12 @@ Not affiliated with COGBox or Xbox Game Studios.
 
 - 能过热的枪（重机枪、转管炮这类）在 `GearWeapon` 上有 `CurrentBarrelHeat`（float，2 代 `+0x8FC`）
   和 `GoalBarrelHeat`（`+0x904`），打到 `MaxBarrelHeat` 才会置 `bOverheated`、进惩罚冷却。
+- **载具炮也算**：`GearVWeap_*`（骑 Reaver 时开的那个转管炮 / 炮）是单独的类，名字不是
+  `GearWeap` 开头，一开始被实例扫描漏掉了。现在单独收一份名单，只清**玩家自己那台载具上**的炮
+  （判据和无敌同一套：炮的 `Instigator` / `Owner` 落在玩家座位 Pawn、玩家本体、玩家载具里）。
+  实测骑 Reaver 时：玩家座位 `GearWeaponPawn` 名下那把 `GearVWeap_ReaverMinigun`、
+  玩家 `Vehicle_RideReaver` 名下那把 `GearVWeap_RideReaverCannon` 算玩家侧；
+  敌人 Reaver 的炮归 AI 座位 Pawn，一个字节都不碰。
 - 补满那一拍顺手把这两个**运行时值**清零，热量永远到不了上限，也就不会停火冷却。
 - 只清这两个当前值，`MaxBarrelHeat` / `BarrelHeatPerShot` / `BarrelHeatCooldownTime` 这些**设计值
   一个字节都不动**；本来就为 0（不能过热的枪）读一下发现是 0 就不写，等于零开销。
@@ -254,6 +260,14 @@ Measured:
   and force a penalty cooldown.
 - The refill tick zeroes those two **runtime** values, so heat never reaches the cap and
   the gun never stops to cool down.
+- **Vehicle guns count too**: `GearVWeap_*` (the rotary cannon / cannon you fire while riding a
+  Reaver) is a separate class family whose names don't start with `GearWeap`, so the instance
+  scan used to miss them entirely. They now get their own list, and only the guns on **your own**
+  vehicle are cooled (same ownership test as god mode: the gun's `Instigator` / `Owner` must be
+  your seat pawn, your body, or your vehicle). Measured while riding a Reaver: the
+  `GearVWeap_ReaverMinigun` owned by the player's `GearWeaponPawn` seat and the
+  `GearVWeap_RideReaverCannon` owned by the player's `Vehicle_RideReaver` are player-side;
+  the guns on enemy Reavers belong to AI seat pawns and are never touched.
 - Only those runtime values are touched: `MaxBarrelHeat`, `BarrelHeatPerShot` and
   `BarrelHeatCooldownTime` (design values) are never written. Weapons that can't overheat
   already read 0, so nothing is written for them — zero cost.

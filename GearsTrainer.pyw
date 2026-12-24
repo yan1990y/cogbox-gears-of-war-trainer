@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r30'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r31'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -402,6 +402,7 @@ class Gow3Backend(BaseBackend):
         self.heat_off = None        # CurrentBarrelHeat（float）：枪管过热
         self.heat_goal_off = None   # GoalBarrelHeat（float）
         self._pawns = []            # [(obj, 类名, 类指针)]
+        self._vweaps = []           # 载具炮（GearVWeap_*）：不补弹，只清过热
         self._god_list = []         # 上一次算出来的玩家 Pawn 地址（1 秒有效）
         self._god_ts = 0.0
         self._pcls_cache = {}       # 类指针 -> 是不是 Pawn 子类
@@ -827,6 +828,7 @@ class Gow3Backend(BaseBackend):
         self._my_pawn = None
         self._learn_ts = 0.0
         self._pawns = []            # Pawn 名单同样是「这一局」的地址，一起作废
+        self._vweaps = []
         self._god_list, self._god_ts = [], 0.0
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
@@ -854,6 +856,7 @@ class Gow3Backend(BaseBackend):
         self.owner_link_off = None
         self.heat_off = self.heat_goal_off = None
         self._pawns = []
+        self._vweaps = []
         self._god_list, self._god_ts = [], 0.0
 
     def _forget(self, obj):
@@ -950,7 +953,8 @@ class Gow3Backend(BaseBackend):
             return v
         v = ''
         cn = self._name(self._u32(cls + self.NAME_OFF) or 0)
-        if cn.startswith('GearWeap') and cn not in ('GearWeapon', 'GearWeaponPawn') \
+        if (cn.startswith('GearWeap') or cn.startswith('GearVWeap')) \
+                and cn not in ('GearWeapon', 'GearWeaponPawn', 'GearVehicleWeapon') \
                 and 'PickupFactory' not in cn and self._cls_is_weapon(cls):
             v = cn
         cache[cls] = v
@@ -1041,18 +1045,25 @@ class Gow3Backend(BaseBackend):
         ptrs, _count = self._obj_table()
         if not ptrs:
             return self._inst
-        out, pawns = [], []
+        out, pawns, vweaps = [], [], []
         for obj in ptrs:
             if self.cancel:      # 取消连接 / 关窗口：放弃这次扫描
                 return self._inst
             w, p = self._scan_obj2(obj)
             if w:
-                out.append(w)
+                # 载具炮（GearVWeap_*）单独放：它们不参与补弹（弹链是游戏管理的），
+                # 但玩家自己那台上的枪一样会过热，refill 里要顺手把热量清零。
+                if w[1].startswith('GearVWeap'):
+                    vweaps.append(w)
+                else:
+                    out.append(w)
             if p:
                 pawns.append(p)
         self._pawns = pawns
+        self._vweaps = vweaps
         if pawns:
-            log_event(f'scan: {len(out)} weapon object(s), {len(pawns)} pawn object(s)')
+            log_event(f'scan: {len(out)} weapon object(s), {len(pawns)} pawn object(s), '
+                      f'{len(vweaps)} vehicle weapon(s)')
         if out:
             self._inst = out
             self._inst_set = {it[0] for it in out}
@@ -1391,6 +1402,29 @@ class Gow3Backend(BaseBackend):
             if not used and 0 < cap <= 5000 and spare < cap:
                 if self._w32(obj, self.SPARE_OFF, cap, 'refill'):
                     n += 1
+        n += self._cool_mounted()
+        return n
+
+    def _cool_mounted(self):
+        """载具炮（GearVWeap_*）的过热：只清玩家自己那台载具上的枪。
+
+        载具炮不参与补弹（弹链由游戏自己管，写错了容易把载具搞坏），但玩家骑在
+        Reaver 上开的那些炮同样有 CurrentBarrelHeat，热量到顶一样会停火冷却。
+        归属判据跟无敌用同一套：炮的 Instigator / Owner 落在「玩家侧对象」
+        （玩家的座位 Pawn、玩家本体、玩家那台载具）里，才算玩家的。
+        敌人 Reaver 上的炮归 AI 座位 Pawn 所有，一个字节都不碰。
+        """
+        if not self.heat_off or not self._vweaps:
+            return 0
+        side = set(self._god_pawns())
+        if not side:
+            return 0
+        n = 0
+        for obj, _cn, _cls in list(self._vweaps):
+            inst = self._u32(obj + self.inst_off) if self.inst_off else 0
+            own = self._u32(obj + self.owner_link_off) if self.owner_link_off else 0
+            if inst in side or own in side:
+                n += self._cool(obj)
         return n
 
     def _cool(self, obj):
