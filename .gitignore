@@ -23,3 +23,5 @@ desktop.ini
 
 GearsTrainer-crash.log
 docs/_diag*.png
+*.log
+*.log.tmp
