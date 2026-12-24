@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r34'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-25 r35'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -226,8 +226,8 @@ class BaseBackend:
     # 唯一的作弊开关（点一下绿=开、再点红=关）。数值冻结那套已经去掉：
     # 补满本身每 150ms 把「已用发数」清零、备弹推到上限，效果就是一直满，
     # 冻结只是同一件事的一半，留着反而让人以为要开两个。
-    refill_label = '无限子弹\n只补玩家手上的枪：已用清零、备弹推到上限，枪管热量也清零'
-    refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up, cools the barrel'
+    refill_label = '无限子弹\n只补玩家手上的枪：已用清零、备弹推到上限，枪管热量/过热也按住'
+    refill_label_en = 'Infinite ammo\nPlayer weapons only: zeroes rounds used, tops the reserve up, no barrel heat or overheat'
     # 无敌：只把玩家自己那几个 Pawn 的血量钉回上限，敌人的一个字节都不碰
     has_god = False             # 连接时在属性表里找到 Health / HealthMax 才置 True
     god_label = '无敌\n只护玩家自己：血掉多少补回多少，敌人和队友一个字节都不碰'
@@ -354,6 +354,10 @@ class Gow3Backend(BaseBackend):
     FLAG_OFF = 0x2C4
     INF_SPARE_BIT = 0x00800000
 
+    # 计时式过热的枪（布鲁马克侧炮 / 特洛伊卡 / 转管炮）：把这个阈值抬到 1 小时，
+    # 连射永远到不了，也就永远不会置 bOverheated。关开关/断开时写回原值。
+    HEAT_MAX_FIRE = 3600.0
+
     def __init__(self):
         super().__init__()
         self.gw_cls = None
@@ -401,6 +405,13 @@ class Gow3Backend(BaseBackend):
         self.owner_link_off = None  # Actor.Owner：串玩家本体 / 载具用
         self.heat_off = None        # CurrentBarrelHeat（float）：枪管过热
         self.heat_goal_off = None   # GoalBarrelHeat（float）
+        # 「计时式过热」：布鲁马克侧炮 / 特洛伊卡 / 转管炮这类不走热量插值，
+        # 而是「连续开火超过 MaxFiringTimeBeforeOverheat 秒就置 bOverheated」。
+        # 这几个字段每个类族偏移都不一样，按属性名逐类解析并缓存。
+        self._heat_cache = {}       # 类指针 -> {'heat','goal','over','maxfire'}
+        self._heatprops = None      # 只按名字建一次的四类属性索引
+        self._heat_saved = {}       # (对象, 偏移) -> 原始 MaxFiringTimeBeforeOverheat
+        self._mask_off = None       # BoolProperty 的掩码字段偏移（自动探测）
         self._pawns = []            # [(obj, 类名, 类指针)]
         self._vweaps = []           # 载具炮（GearVWeap_*）：不补弹，只清过热
         self._god_list = []         # 上一次算出来的玩家 Pawn 地址（1 秒有效）
@@ -829,6 +840,10 @@ class Gow3Backend(BaseBackend):
         self._learn_ts = 0.0
         self._pawns = []            # Pawn 名单同样是「这一局」的地址，一起作废
         self._vweaps = []
+        self._heat_cache = {}       # 类指针 -> 过热字段布局（新进程要重解析）
+        self._heatprops = None
+        self._heat_saved = {}       # 对象地址已作废，旧的原值也没法写回去了
+        self._mask_off = None
         self._god_list, self._god_ts = [], 0.0
         if hasattr(self, '_spare_max'):
             self._spare_max = {}
@@ -1414,7 +1429,7 @@ class Gow3Backend(BaseBackend):
         （玩家的座位 Pawn、玩家本体、玩家那台载具）里，才算玩家的。
         敌人 Reaver 上的炮归 AI 座位 Pawn 所有，一个字节都不碰。
         """
-        if not self.heat_off or not self._vweaps:
+        if not self._vweaps:
             return 0
         side = set(self._god_pawns())
         if not side:
@@ -1428,26 +1443,145 @@ class Gow3Backend(BaseBackend):
         return n
 
     def _cool(self, obj):
-        """把枪管热量清零，过热条就永远涨不上去。
+        """把一把枪的过热按住（两种机制都要管）。
 
-        能过热的枪（重机枪 / 转管炮这类）在 GearWeapon 上有 CurrentBarrelHeat（float），
-        打到 MaxBarrelHeat 才会置 bOverheated、进惩罚冷却。这里只清「当前热量」和
-        「目标热量」两个运行时值，设计值（MaxBarrelHeat / BarrelHeatPerShot）一个字节都不动；
-        不能过热的枪这两个字段本来就是 0，读一下发现是 0 就不写，等于零开销。
+        ① 热量插值式：GearWeapon 上的 CurrentBarrelHeat / GoalBarrelHeat（float），
+           打到 MaxBarrelHeat 才会置 bOverheated。每拍清零就永远到不了上限。
+        ② 计时式：布鲁马克侧炮（GearWeap_BrumakWeaponBase）、特洛伊卡、转管炮这类，
+           根本没有热量插值，而是「连射超过 MaxFiringTimeBeforeOverheat 秒 → 置
+           bOverheated → 冷却 CooldownTime 秒」。对这种枪清零 CurrentBarrelHeat
+           毫无效果（2026-12-25 用户实测「载具武器还是过热」就是这个原因）。
+           处理办法：把 bOverheated 位清掉，并把 MaxFiringTimeBeforeOverheat 抬到
+           HEAT_MAX_FIRE（1 小时），等于永远射不到那个阈值；关闭开关/断开时还原。
+
+        设计值里只临时改 MaxFiringTimeBeforeOverheat 一项，而且原值记在
+        _heat_saved 里、关掉就写回去；MaxBarrelHeat / CooldownTime 一个字节不动。
         """
-        if not self.heat_off:
-            return 0
+        spec = self._heat_spec(self._u32(obj + self.CLS_OFF))
         n = 0
-        raw = self._rd(obj + self.heat_off, 4)
-        if raw and len(raw) == 4 and int.from_bytes(raw, 'big'):
-            if self._w32(obj, self.heat_off, 0, 'cool'):
-                n += 1
-        if self.heat_goal_off:
-            raw = self._rd(obj + self.heat_goal_off, 4)
+        for key, fallback in (('heat', self.heat_off), ('goal', self.heat_goal_off)):
+            off = spec.get(key) or fallback
+            if not off:
+                continue
+            raw = self._rd(obj + off, 4)
             if raw and len(raw) == 4 and int.from_bytes(raw, 'big'):
-                if self._w32(obj, self.heat_goal_off, 0, 'cool'):
+                if self._w32(obj, off, 0, 'cool'):
+                    n += 1
+        n += self._overheat_off(obj, spec)
+        return n
+
+    def _overheat_off(self, obj, spec):
+        """计时式过热：清 bOverheated 位 + 抬高过热阈值。"""
+        n = 0
+        ov = spec.get('over')
+        if ov and ov[1]:
+            off, mask = ov
+            word = self._u32(obj + off)
+            if word is not None and (word & mask):
+                if self._w32(obj, off, word & ~mask & 0xFFFFFFFF, 'cool-flag'):
+                    n += 1
+        mf = spec.get('maxfire')
+        if mf:
+            cur = self._f32(obj, mf)
+            if cur is not None and 0 < cur < self.HEAT_MAX_FIRE:
+                key = (obj, mf)
+                if key not in self._heat_saved:
+                    self._heat_saved[key] = cur
+                bits = int.from_bytes(struct.pack('>f', self.HEAT_MAX_FIRE), 'big')
+                if self._w32(obj, mf, bits, 'heatmax'):
                     n += 1
         return n
+
+    def restore_heat(self):
+        """关掉无限子弹 / 断开前：把改过的 MaxFiringTimeBeforeOverheat 写回原值。"""
+        n = 0
+        for (obj, off), v in list(self._heat_saved.items()):
+            bits = int.from_bytes(struct.pack('>f', v), 'big')
+            if self._w32(obj, off, bits, 'heatmax-off'):
+                n += 1
+        self._heat_saved.clear()
+        return n
+
+    def _mask_offset(self):
+        """BoolProperty 的掩码字段在自己的结构体里，位置各作不同（2 代 +0x84，审判 +0x68）。
+
+        不写死：拿一批 BoolProperty 试候选偏移。真正的掩码字段有两个特征：
+        值全是「单 bit」，而且是 32 个不同的 bit 轮流用（同一个偏移槽上最多挤 32 个
+        bool）。像 +0x44/+0x48 那种「全是 1」的字段（数组维度之类）只有 1 种取值，
+        直接淘汰。一局只探一次。
+        """
+        if self._mask_off is not None:
+            return self._mask_off
+        meta = self._meta_scan()
+        props = [o for o, _n, _c, cn in (meta['objs'] if meta else [])
+                 if cn == 'BoolProperty'][:120]
+        best, best_score = 0, 3          # 至少要有 4 种不同的 bit 才算
+        for off in range(0x40, 0xB0, 4):
+            seen = set()
+            for p in props:
+                v = self._u32(p + off) or 0
+                if v and (v & (v - 1)) == 0:      # 单 bit
+                    seen.add(v)
+            if len(seen) > best_score:
+                best, best_score = off, len(seen)
+        self._mask_off = best
+        if best:
+            log_event(f'heat: BoolProperty mask field +0x{best:X} '
+                      f'(auto-detected, {best_score} distinct bits)')
+        return best
+
+    def _heat_index(self):
+        """只把四个热相关属性挑出来建索引（按名字），一局只建一次。"""
+        if self._heatprops is not None:
+            return self._heatprops
+        want = ('CurrentBarrelHeat', 'GoalBarrelHeat', 'bOverheated',
+                'MaxFiringTimeBeforeOverheat')
+        idx = {k: [] for k in want}
+        meta = self._meta_scan()
+        for obj, nidx, _cls, cn in (meta['objs'] if meta else []):
+            if cn not in ('FloatProperty', 'BoolProperty'):
+                continue
+            nm = self._name(nidx)
+            if nm not in idx:
+                continue
+            outer = self._u32(obj + self.OUTER_OFF)
+            off = self._u32(obj + self.PROP_OFF)
+            if outer and off:
+                idx[nm].append((outer, off, obj))
+        self._heatprops = idx
+        return idx
+
+    def _heat_spec(self, cls):
+        """类指针 -> 这个类族的过热字段布局（按属性名 + 继承深度解析，不写死）。"""
+        if not cls:
+            return {}
+        spec = self._heat_cache.get(cls)
+        if spec is not None:
+            return spec
+        hier = self._hier(cls)
+        idx = self._heat_index()
+        spec = {'heat': 0, 'goal': 0, 'over': None, 'maxfire': 0}
+        for nm, key in (('CurrentBarrelHeat', 'heat'), ('GoalBarrelHeat', 'goal'),
+                        ('MaxFiringTimeBeforeOverheat', 'maxfire')):
+            best, depth = 0, -1
+            for outer, off, _p in idx[nm]:
+                d = hier.get(outer)
+                if d is None:
+                    continue
+                if d > depth:
+                    best, depth = off, d
+            spec[key] = best
+        moff = self._mask_offset()
+        depth = -1
+        for outer, off, pobj in idx['bOverheated']:
+            d = hier.get(outer)
+            if d is None or d <= depth:
+                continue
+            mask = (self._u32(pobj + moff) or 0) if moff else 0
+            spec['over'] = (off, mask)
+            depth = d
+        self._heat_cache[cls] = spec
+        return spec
 
     def set_native_flag(self, on):
         if not self._churn_gate():
@@ -1883,8 +2017,13 @@ class Worker(QThread):
     def set_modes(self, refill, god):
         """两个作弊开关的状态由界面推过来（无限子弹 / 无敌）。"""
         with self._lock:
+            before = self.refill
             self.refill = bool(refill)
             self.god = bool(god)
+        if before and not refill:
+            # 关掉无限子弹：把为「计时式过热」抬高过的阈值写回原值（在 worker 线程里做，
+            # 避免和后台每拍写入抢同一个句柄）。断开时 _handle 里还会再兜一次。
+            self._push('heat_restore')
 
     def stop(self):
         self._stop = True
@@ -1990,6 +2129,11 @@ class Worker(QThread):
             if self.native_on and b.proc and b.implemented:
                 b.set_native_flag(False)
                 self.native_on = False
+            if b.proc and b.implemented:
+                try:
+                    b.restore_heat()     # 阈值还原，别把抬高后的值留在游戏里
+                except Exception:
+                    pass
             b.disconnect()
             self.refill = False
             self.god = False
@@ -2004,6 +2148,14 @@ class Worker(QThread):
             self.logLine.emit(tr(f'原生无限备弹标志 {"置位" if value else "清除"}，改动 {n} 处',
                                  f'Native infinite reserve flag {"set" if value else "cleared"} '
                                  f'— {n} locations'))
+        elif kind == 'heat_restore' and b.proc:
+            try:
+                n = b.restore_heat()
+            except Exception:
+                n = 0
+            if n:
+                self.logLine.emit(tr(f'过热阈值已还原（{n} 处）',
+                                     f'Overheat threshold restored ({n} place(s))'))
 
 
 # --------------------------------------------------------------------------- #

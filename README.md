@@ -60,9 +60,22 @@ Not affiliated with COGBox or Xbox Game Studios.
   玩家 `Vehicle_RideReaver` 名下那把 `GearVWeap_RideReaverCannon` 算玩家侧；
   敌人 Reaver 的炮归 AI 座位 Pawn，一个字节都不碰。
 - 补满那一拍顺手把这两个**运行时值**清零，热量永远到不了上限，也就不会停火冷却。
+- **还有第二种过热机制：计时式**。布鲁马克侧炮（`GearWeap_BrumakWeaponBase`）、特洛伊卡
+  （`GearWeap_TroikaBase`）、转管炮（`GearWeap_HeavyMiniGunBase`）这类根本没有热量插值，
+  而是「连射超过 `MaxFiringTimeBeforeOverheat` 秒（2 代布鲁马克侧炮是 6 秒）就置 `bOverheated`，
+  然后冷却 `CooldownTime` 秒」。对这种枪清零 `CurrentBarrelHeat` 一点用都没有——
+  2026-12-25 用户实测「骑布鲁马克时炮还是过热」就是这个原因（当时 `bOverheated` 位确实是置着的）。
+  现在按**类族**解析这组字段（`bOverheated` 的偏移和掩码每个类都不一样：布鲁马克 `+0x924`
+  mask `0x08000000`、特洛伊卡 `+0x930` mask `0x40000000`、Reaver 转管炮 `+0x97C` mask `0x40000000`、
+  重机枪 `+0xA48` mask `0x40000000`），每拍清 `bOverheated` 位，并把
+  `MaxFiringTimeBeforeOverheat` 临时抬到 3600 秒（等于永远打不到阈值）。
+- 这个阈值是唯一被临时改动的设计值，**原值记录在案，关掉「无限子弹」或断开连接时立刻写回**。
+  `CooldownTime` / `OverheatPenaltyTime` / `MaxBarrelHeat` 这些一个字节都不动。
+- `BoolProperty` 的掩码字段位置各作不同（2 代 `+0x84`、审判 `+0x68`），现在是**自动探测**的：
+  拿一批 bool 属性试候选偏移，取「单 bit 取值种类最多」的那一个（2 代探出来是 `+0x84`，31 种 bit），
+  不再写死。
 - 只清这两个当前值，`MaxBarrelHeat` / `BarrelHeatPerShot` / `BarrelHeatCooldownTime` 这些**设计值
   一个字节都不动**；本来就为 0（不能过热的枪）读一下发现是 0 就不写，等于零开销。
-- `bOverheated` 不强行清位：热量到不了上限，游戏自己就不会置它，也用不着去碰每个子类各自的偏移。
 
 **无敌**是第二个开关，只保护玩家自己那一两个 Pawn：
 
@@ -271,8 +284,25 @@ Measured:
 - Only those runtime values are touched: `MaxBarrelHeat`, `BarrelHeatPerShot` and
   `BarrelHeatCooldownTime` (design values) are never written. Weapons that can't overheat
   already read 0, so nothing is written for them — zero cost.
-- `bOverheated` is not force-cleared: heat never reaches the cap, so the game never sets it
-  and there is no need to touch each subclass's own offset.
+- **There is a second overheat mechanism: timed.** The Brumak side gun
+  (`GearWeap_BrumakWeaponBase`), the Troika (`GearWeap_TroikaBase`) and heavy miniguns
+  (`GearWeap_HeavyMiniGunBase`) have no barrel-heat interpolation at all. They work as
+  "keep firing longer than `MaxFiringTimeBeforeOverheat` (6 s on the GOW2 Brumak side gun)
+  → set `bOverheated` → cool down for `CooldownTime` seconds". Zeroing `CurrentBarrelHeat`
+  does nothing for them — that is exactly why the user still overheated while riding a
+  Brumak on 2026-12-25 (`bOverheated` was in fact set at the time). The trainer now resolves
+  that field group **per class family** (`bOverheated` differs per subclass: Brumak `+0x924`
+  mask `0x08000000`, Troika `+0x930` mask `0x40000000`, Reaver minigun `+0x97C` mask
+  `0x40000000`, heavy minigun `+0xA48` mask `0x40000000`), clears the `bOverheated` bit on
+  every tick, and temporarily raises `MaxFiringTimeBeforeOverheat` to 3600 s so the threshold
+  can never be reached.
+- That threshold is the only design value touched temporarily, and the original is recorded
+  and written back as soon as you turn "Infinite ammo" off or disconnect. `CooldownTime`,
+  `OverheatPenaltyTime` and `MaxBarrelHeat` are never modified.
+- The `BoolProperty` mask field sits at a different offset per game (GOW2 `+0x84`,
+  Judgment `+0x68`) and is now **auto-detected**: sample a batch of bool properties, try
+  candidate offsets, and keep the one with the most distinct single-bit values (GOW2 resolves
+  to `+0x84` with 31 distinct bits).
 
 **God mode** is the second switch, and it covers only the player's own pawns:
 
