@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-25 r36'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-25 r37'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -384,6 +384,7 @@ class Gow3Backend(BaseBackend):
         self.owner_ok = False       # 两个偏移都解析出来了才按归属过滤
         self._own = {}              # 武器对象 -> (是不是玩家的, 持有者 Pawn, 判定时刻)
         self.OWN_FAIL_TTL = 2.0     # 「不是玩家的」这个结论多久后重新问一次（秒）
+        self.OWN_POS_TTL = 3.0      # 「是玩家的」也要过期：重生/读档后地址可能被别人占用
         self._pc_cache = {}         # Pawn -> 是不是玩家操控
         self._owner_checked = False  # 归属偏移是否已经用真实的 Pawn 验过一次
         self._sanity_bad = 0        # 归属自检连续对不上的次数（3 次才关过滤）
@@ -767,12 +768,14 @@ class Gow3Backend(BaseBackend):
         rec = self._own.get(obj)
         now = time.time()
         if rec is not None and rec[1] == pawn:
-            # 肯定结论可以一直贴着这地址用（持有者不变就还是玩家的）；
-            # 否定结论必须过期重判：换关卡/刚捡起来那一小会儿，枪已经挂到玩家 Pawn 上，
-            # 但 Pawn.Controller 还没写好，会被判成「不是玩家的」——之后持有者指针不变，
-            # 这个错误的“否”就永久粘住了（火焰喷射器补不到就是撞这儿）。
-            if rec[0] or now - rec[2] < self.OWN_FAIL_TTL:
-                return rec[0]
+            # 肯定结论可以贴着这地址用一小会儿，但**不能永久**：死亡重生 / 读档之后，
+            # 同一个地址可能已经被别的武器对象占用，而它的 Instigator 也会重新指到
+            # 玩家身上——旧结论留着，就会拿“是玩家的”去写一把其实不是的枪。
+            # 反正这一拍本来就要读 4 字节 Instigator，重新判一次的代价可以忽略。
+            if rec[0] and now - rec[2] < self.OWN_POS_TTL:
+                return True
+            if not rec[0] and now - rec[2] < self.OWN_FAIL_TTL:
+                return False
         if pawn:
             pcls = self._u32(pawn + self.CLS_OFF)
             if not pcls:
@@ -1205,6 +1208,16 @@ class Gow3Backend(BaseBackend):
             pawn = self._u32(self._my_ctrl + self.pawn_off) if self._my_ctrl else 0
             if not pawn:
                 return 0
+        if pawn and self._my_pawn and pawn != self._my_pawn:
+            # 玩家 Pawn 换人了：死亡重生 / 读档 / 上下载具。旧归属结论一律作废，
+            # 否则「这把枪是玩家的」会粘在旧地址上——重生后同一地址可能已经是敌人的枪，
+            # 拿着旧结论去写就是往敌人枪里塞子弹（也可能写到半废对象上）。
+            self._own.clear()
+            self._pc_cache.clear()
+            self._owner_told = False
+            self._god_list, self._god_ts = [], 0.0     # 死了的那个 Pawn 别再抬血
+            log_event(f'player pawn changed 0x{(self._my_pawn or 0):08X} -> 0x{pawn:08X} '
+                      f'(respawn/reload) -> ownership cache cleared')
         self._my_pawn = pawn
         obj = self._u32(pawn + self.weapon_off)
         if not obj:
