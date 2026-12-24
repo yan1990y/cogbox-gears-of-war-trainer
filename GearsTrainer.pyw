@@ -21,7 +21,7 @@ import threading
 import time
 from collections import deque
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QFontDatabase, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r31'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r32'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -2413,6 +2413,7 @@ class MainWindow(QMainWindow):
         self.list.setFixedWidth(230)
         self.panels = {}
         self._guard = False
+        self._blocking = False      # 「先断开连接」提示框开着时为 True，防嵌套重入
         self.stack = QStackedWidget()
 
         for g in GAMES:
@@ -2486,6 +2487,18 @@ class MainWindow(QMainWindow):
             f"{tr('只改弹药数值和玩家自己的血量，不动代码段。', 'Changes ammo and the player\'s own health — never patches code.')}<br>"
             f"{tr('仅支持单机，不支持合作模式。', 'Single-player only — co-op is not supported.')}")
 
+    def _select_row(self, row):
+        """把左侧列表的选中行钉回 row，且绝不触发 on_row_changed。"""
+        if row < 0 or self.list.count() <= row:
+            return
+        self._guard = True
+        self.list.blockSignals(True)
+        try:
+            self.list.setCurrentRow(row)
+        finally:
+            self.list.blockSignals(False)
+            self._guard = False
+
     def on_row_changed(self, row):
         """有作弊开关开着时，禁止切到别的游戏，避免两套写回互相冲突。"""
         global LAST_GAME
@@ -2495,17 +2508,29 @@ class MainWindow(QMainWindow):
         if cur >= 0 and cur != row:
             panel = self.stack.widget(cur)
             if panel is not None and panel.is_locked():
-                self._guard = True
-                self.list.setCurrentRow(cur)
-                self._guard = False
-                panel.say(tr('还没断开连接，已阻止切换游戏',
-                             'Still connected — switching games is blocked'))
-                QMessageBox.information(
-                    self, tr('先断开连接', 'Disconnect first'),
-                    tr('当前游戏还连着（改内存的线程在跑）。\n'
-                       '为避免两个面板同时操作游戏，请先点「断开」再切换游戏。',
-                       'The current game is still connected (a worker thread is writing).\n'
-                       'Click "Disconnect" before switching to another game.'))
+                # QListWidget 是「先发 currentRowChanged、后提交自己的选中状态」的：
+                # 在信号里 setCurrentRow(cur)，随后它把自己那个待提交的 row 落下来，
+                # 结果就是提示弹了、右边页面没换，但左边高亮跑到了另一个作品。
+                # 所以钉三次：立刻一次、进事件循环一次（0ms）、对话框关掉后一次。
+                if self._blocking:      # 对话框还开着（嵌套循环里又被改了一次）：只钉不弹
+                    self._select_row(cur)
+                    return
+                self._blocking = True
+                try:
+                    self._select_row(cur)
+                    QTimer.singleShot(0, lambda r=cur: self._select_row(r))
+                    panel.say(tr('还没断开连接，已阻止切换游戏',
+                                 'Still connected — switching games is blocked'))
+                    QMessageBox.information(
+                        self, tr('先断开连接', 'Disconnect first'),
+                        tr('当前游戏还连着（改内存的线程在跑）。\n'
+                           '为避免两个面板同时操作游戏，请先点「断开」再切换游戏。',
+                           'The current game is still connected (a worker thread is writing).\n'
+                           'Click "Disconnect" before switching to another game.'))
+                finally:
+                    self._blocking = False
+                self._select_row(cur)
+                self.stack.setCurrentIndex(cur)
                 return
         self.stack.setCurrentIndex(row)
         item = self.list.item(row)
