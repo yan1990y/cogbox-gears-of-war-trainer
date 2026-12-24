@@ -37,7 +37,7 @@ APP_VERSION = '1.0'
 AUTHOR = 'yan1990y'
 REPO_URL = 'https://github.com/yan1990y/cogbox-gears-of-war-trainer'
 
-BUILD = '2026-12-24 r32'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
+BUILD = '2026-12-24 r33'          # 每次发版加一，写在写入留痕的文件头里，用来判断跑的是哪一版
 
 # --------------------------------------------------------------------------- #
 #  写入留痕
@@ -2031,6 +2031,8 @@ class ToggleButton(QPushButton):
 
 
 class GamePanel(QWidget):
+    lockChanged = pyqtSignal()      # 连接状态变了：让主窗口重算左侧列表能不能点
+
     def __init__(self, backend, parent=None):
         super().__init__(parent)
         self.backend = backend
@@ -2223,6 +2225,7 @@ class GamePanel(QWidget):
             self.reset_toggles()
         self._refresh_hint()
         self.set_controls_enabled(ok)
+        self.lockChanged.emit()
 
     def reset_toggles(self):
         """断开/游戏退出/连接失败时，把所有作弊开关复位成红色。"""
@@ -2241,6 +2244,7 @@ class GamePanel(QWidget):
     def on_lost(self):
         self.phase = 'idle'
         self.connected = False
+        self.lockChanged.emit()
         self._refresh_connect()
         self._refresh_hint()
         self.reset_toggles()
@@ -2422,6 +2426,7 @@ class MainWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, g['key'])
             self.list.addItem(item)
             panel = GamePanel(backend)
+            panel.lockChanged.connect(self._apply_row_lock)
             self.stack.addWidget(panel)
             self.panels[g['key']] = panel
         self._fill_game_list()
@@ -2440,6 +2445,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(tip)
         self._tip = tip
         self._set_tip()
+        self._apply_row_lock()
 
     # ---------------- 语言 ----------------
     def _reg(self, widget, zh, en):
@@ -2486,6 +2492,34 @@ class MainWindow(QMainWindow):
             f"GitHub: <a href='{REPO_URL}'>{REPO_URL}</a><br><br>"
             f"{tr('只改弹药数值和玩家自己的血量，不动代码段。', 'Changes ammo and the player\'s own health — never patches code.')}<br>"
             f"{tr('仅支持单机，不支持合作模式。', 'Single-player only — co-op is not supported.')}")
+
+    def _apply_row_lock(self):
+        """连着游戏时，把左侧其它作品条目直接设成「点不动」。
+
+        只靠 currentRowChanged 里「钉回选中行」是不够的：QListWidget 收到鼠标点击后是
+        先发信号、后提交自己的选中状态，提交那一下并不保证再发一次信号，于是会出现
+        「页面没换、高亮却跑到另一个作品」。把条目本身禁掉，点击根本走不到选中这一步。
+        """
+        cur = self.stack.currentIndex()
+        panel = self.stack.widget(cur) if cur >= 0 else None
+        locked = bool(panel is not None and panel.is_locked())
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            if item is None:
+                continue
+            flags = item.flags()
+            if locked and i != cur:
+                item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
+            else:
+                item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
+        if not hasattr(self, '_tip'):
+            return
+        if locked:
+            self._tip.setText(tr(
+                '已连接：左侧其它作品暂时点不动（条目前提是先断开），先点「断开」再切换。',
+                'Connected — the other games in the list are locked. Click "Disconnect" first.'))
+        else:
+            self._set_tip()
 
     def _select_row(self, row):
         """把左侧列表的选中行钉回 row，且绝不触发 on_row_changed。"""
